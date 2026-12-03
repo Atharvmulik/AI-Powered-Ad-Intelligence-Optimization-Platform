@@ -22,6 +22,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.core.metrics import install_metrics
 from app.db.session import engine
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.aiinsight import router as aiinsight_router
@@ -115,6 +116,9 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    # ── Prometheus metrics (GET /metrics) ───────────────────────────────
+    install_metrics(application)
 
     # ── REST routers ────────────────────────────────────────────────────
     application.include_router(dashboard_router, prefix="/api/v1")

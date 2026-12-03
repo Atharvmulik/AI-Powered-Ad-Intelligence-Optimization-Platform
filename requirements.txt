@@ -1,5 +1,6 @@
 aiohappyeyeballs==2.6.2
 aiokafka==0.14.0
+alembic>=1.13
 annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.13.0
@@ -51,6 +52,7 @@ itsdangerous==2.2.0
 joblib==1.5.3
 kafka-python==2.3.1
 kiwisolver==1.5.0
+lightgbm==4.7.0
 llvmlite==0.47.0
 loguru==0.7.3
 MarkupSafe==3.0.3
@@ -62,6 +64,7 @@ numpy==2.4.6
 opentelemetry-api==1.42.1
 opentelemetry-proto==1.42.1
 opentelemetry-semantic-conventions==0.63b1
+openpyxl==3.1.5
 packaging==26.2
 pandas==2.3.3
 passlib==1.7.4
@@ -91,9 +94,12 @@ pytz==2026.2
 pywin32==311
 PyYAML==6.0.3
 redis==8.0.0
+reportlab==5.0.1
 requests==2.34.2
 rsa==4.9.1
+scikit-learn==1.9.0
 scipy==1.17.1
+shap==0.52.0
 six==1.17.0
 slicer==0.0.8
 smmap==5.0.3
@@ -111,6 +117,10 @@ waitress==3.0.2
 wcwidth==0.7.0
 Werkzeug==3.1.8
 win32_setctime==1.2.0
+xgboost==3.4.1
 yarl==1.24.2
 zipp==4.1.0
 python-multipart>=0.0.9
+prometheus-client==0.26.0
+prometheus-fastapi-instrumentator==8.1.0
+psutil==7.2.2

@@ -1,0 +1,29 @@
+# Monitoring stack for local development.
+#
+# The API (uvicorn) and the runner run on the host, not in containers, so
+# Prometheus reaches them through host.docker.internal (see monitoring/prometheus.yml).
+#
+#   docker compose up -d prometheus      start
+#   docker compose logs -f prometheus    logs
+#   docker compose down                  stop (metrics history is kept in the volume)
+#   docker compose down -v               stop and delete the history
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: adai-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"          # UI at http://localhost:9090, not exposed to the network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # already built in on Docker Desktop; needed on Linux
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:

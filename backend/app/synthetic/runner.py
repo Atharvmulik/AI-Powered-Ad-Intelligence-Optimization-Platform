@@ -10,7 +10,9 @@ from collections import Counter, defaultdict
 
 from sqlalchemy import text
 
+from app.core.metrics import instrument_inference, instrument_writer, start_runner_metrics_server
 from app.db.session import AsyncSessionLocal
+from app.synthetic.activity_window import ActivityWindow
 from app.synthetic.config import SimulationConfig
 from app.synthetic.db_writer import SyntheticEventWriter
 from app.synthetic.event_generator import EventGenerator, choose_users, load_reference_data
@@ -27,6 +29,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=100)
     parser.add_argument("--fraud-rate", type=float, default=0.05)
     parser.add_argument("--fraud-threshold", type=float, default=0.50)
+    parser.add_argument(
+        "--fraud-window-seconds",
+        type=float,
+        default=300.0,
+        help="rolling window for fraud counters in seconds; 0 keeps the old cumulative counters",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -59,20 +67,18 @@ async def run(config: SimulationConfig) -> Counter[str]:
         ctr_adapter = CTRInferenceAdapter()
         fraud_predictor = FraudPredictor()
         recommendation_engine = RecommendationEngine()
+        # Publish real timings to Prometheus. The wrappers only observe each call:
+        # inputs, outputs and the generation loop below are unchanged.
+        ctr_adapter.predict = instrument_inference("ctr", ctr_adapter.predict)
+        fraud_predictor.predict = instrument_inference("fraud", fraud_predictor.predict)
+        recommendation_engine.recommend = instrument_inference("recommendation", recommendation_engine.recommend)
+        writer.write = instrument_writer(writer.write)
         totals: Counter[str] = Counter()
         started = time.monotonic()
         pending = []
         generated_events = 0
         session_count = 0
-        fraud_history = {
-            "ip_click_count": defaultdict(int),
-            "ip_app_count": defaultdict(int),
-            "ip_os_count": defaultdict(int),
-            "ip_device_count": defaultdict(int),
-            "ip_hour_count": defaultdict(int),
-            "channel_count": defaultdict(int),
-            "app_count": defaultdict(int),
-        }
+        activity = ActivityWindow(window_seconds=config.fraud_window_seconds)
         user_seen_ads = defaultdict(set)
         user_stats = defaultdict(lambda: {"impressions": 0, "clicks": 0, "conversions": 0, "interactions": 0})
         user_ad_clicks: dict[str, dict[str, int]] = defaultdict(dict)
@@ -89,7 +95,7 @@ async def run(config: SimulationConfig) -> Counter[str]:
                 )
                 generated = generator.generate_session(user, profile)
                 for event in generated:
-                    previous_history = {key: dict(counter) for key, counter in fraud_history.items()}
+                    previous_history = activity.history_for(event)
                     previous_seen = set(user_seen_ads.get(event.user_id, set()))
                     user_behavior = user_stats.get(event.user_id, {"impressions": 0, "clicks": 0, "conversions": 0, "interactions": 0})
                     historical_ctr, _ = _user_ctr_history(event.user_id, event.ad_id, user_ad_clicks, user_ad_impressions)
@@ -165,21 +171,7 @@ async def run(config: SimulationConfig) -> Counter[str]:
                         user_behavior["conversions"] += 1
                     user_stats[event.user_id] = user_behavior
 
-                    for key, counter in fraud_history.items():
-                        if key == "ip_click_count":
-                            counter[event.ip] += 1 if event.event_type in {"click", "conversion"} else 0
-                        elif key == "ip_app_count":
-                            counter[f"{event.ip}:{event.app}"] += 1
-                        elif key == "ip_os_count":
-                            counter[f"{event.ip}:{event.os}"] += 1
-                        elif key == "ip_device_count":
-                            counter[f"{event.ip}:{event.device}"] += 1
-                        elif key == "ip_hour_count":
-                            counter[f"{event.ip}:{event.timestamp.hour}"] += 1
-                        elif key == "channel_count":
-                            counter[event.channel] += 1
-                        elif key == "app_count":
-                            counter[event.app] += 1
+                    activity.record(event)
 
                     log.info(
                         "[SYNTHETIC] user=%s profile=%s event=%s ad=%s previous_ip_click_count=%s ip_click_count_after=%s",
@@ -188,10 +180,16 @@ async def run(config: SimulationConfig) -> Counter[str]:
                         event.event_type,
                         event.ad_id,
                         previous_history.get("ip_click_count", {}).get(event.ip, 0),
-                        fraud_history["ip_click_count"].get(event.ip, 0),
+                        activity.counters["ip_click_count"].get(event.ip, 0),
                     )
                     log.info("[CTR] probability=%s label=%s decision=%s latency=%.2fms", event.click_probability, event.ctr_result.get("click_label"), event.ctr_result.get("ad_decision"), event.ctr_result.get("inference_latency_ms", 0.0))
-                    log.info("[FRAUD] score=%.4f label=%s latency=%.2fms", event.fraud_probability, event.fraud_result.get("fraud_label"), event.fraud_result.get("inference_latency_ms", 0.0))
+                    log.info(
+                        "[FRAUD] score=%.4f label=%s session_clicks=%s latency=%.2fms",
+                        event.fraud_probability,
+                        event.fraud_result.get("fraud_label"),
+                        previous_history["velocity"]["session_clicks_window"],
+                        event.fraud_result.get("inference_latency_ms", 0.0),
+                    )
                     log.info("[RECOMMENDER] top_ad=%s score=%.4f", event.recommendation_result.get("ad_id"), event.recommendation_result.get("recommendation_score"))
                     pending.append(event)
                     generated_events += 1
@@ -225,9 +223,11 @@ def main() -> None:
         high_intent_percentage=0.15,
         fraud_percentage=fraud_rate,
         fraud_event_threshold=max(0.0, min(1.0, args.fraud_threshold)),
+        fraud_window_seconds=max(0.0, args.fraud_window_seconds),
     )
     if config.normal_percentage + config.high_intent_percentage + config.fraud_percentage > 1.0:
         raise ValueError("Fraud rate plus the default profile mix exceeds 1.0; reduce --fraud-rate")
+    start_runner_metrics_server()
     try:
         asyncio.run(run(config))
     except (RuntimeError, ValueError) as exc:

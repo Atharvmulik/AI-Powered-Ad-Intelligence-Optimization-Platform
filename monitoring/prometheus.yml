@@ -1,0 +1,31 @@
+# Prometheus scrape configuration (dev).
+# Targets run on the host machine; host.docker.internal is how the container reaches it.
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    env: dev
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # FastAPI backend: request timings, host CPU and memory.
+  # Start uvicorn with --host 0.0.0.0 or the container cannot reach it.
+  - job_name: adai-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+        labels:
+          service: core-api
+
+  # Synthetic traffic runner: model timings, ad-decision time, DB write time, rows written.
+  - job_name: adai-runner
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8001"]
+        labels:
+          service: traffic-runner

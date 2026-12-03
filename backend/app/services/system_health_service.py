@@ -1,34 +1,38 @@
 """
-SystemHealthService — service layer for the System Health module.
+SystemHealthService — real infrastructure health for the System Health page.
 
-All database I/O is encapsulated here.  The router layer calls this class
-exclusively; no SQLAlchemy or raw SQL leaks into the API layer.
+Data sources
+------------
+Prometheus (app.core.prometheus_api)
+    Service timings, SLA badges, latency trend, event throughput, host CPU
+    and memory.  The metrics are published by app/core/metrics.py.
+Postgres (AsyncSession)
+    A live round-trip probe, the fraud-alert count, and the audit-log lines
+    (built from rows that already exist in fraud_events / ml_prediction_logs).
 
-Architecture notes
-------------------
-* Async SQLAlchemy sessions are used throughout (AsyncSession).
-* Every public method is an async coroutine.
-* Redis-ready: caching stubs are present and clearly marked; swap the
-  placeholder body for an actual redis-py / aioredis call when the cache
-  layer lands.
-* Kafka-ready: event-publishing stubs are present; connect an AIOKafka
-  producer when the streaming layer is wired up.
-* Audit log: get_audit_log() derives entries directly from the
-  infrastructure_metrics table.  If a dedicated audit_logs table is added
-  in a later migration, swap the query body — the method signature and
-  return schema stay identical.
+Nothing in this file is generated or simulated.  A value that cannot be
+measured is reported as 0 with the status "Unknown" / "UNKNOWN", never as a
+made-up healthy number.  If Prometheus is unreachable the service still
+answers; everything that comes from Prometheus is reported as unknown.
+
+The public interface (class name, method names, signatures, return types) is
+unchanged, so the router and the WebSocket module need no edits.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import random
-from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+import time
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
 
-from sqlalchemy import func, select, desc
+from sqlalchemy import desc, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
+from app.core import prometheus_api as prom
+from app.core.prometheus_api import PrometheusUnavailable, Sample
 from app.schemas.system_health import (
     AuditLogEntry,
     KafkaThroughputResponse,
@@ -40,140 +44,161 @@ from app.schemas.system_health import (
 
 logger = logging.getLogger(__name__)
 
+
 # ---------------------------------------------------------------------------
-# NFR thresholds — derived from PRD Section 6 (Non-Functional Requirements)
+# Targets and thresholds (PRD Section 6 and 13)
 # ---------------------------------------------------------------------------
 
-_BID_ENGINE_TARGET_MS: float = 100.0   # end-to-end bid response < 100 ms
-_ML_INFERENCE_TARGET_MS: float = 30.0  # ML inference < 30 ms
-_DASHBOARD_LAG_TARGET_S: float = 3.0   # dashboard WebSocket lag < 3 s
+_ML_TARGET_MS: float = 30.0          # ML inference < 30 ms
+_BID_TARGET_MS: float = 100.0        # ad selection + fraud check < 100 ms
+_LAG_TARGET_S: float = 3.0           # event to dashboard < 3 s
+_EVENTS_TARGET_EPS: float = 10_000.0 # event pipeline dev throughput
 
-# Uptime-derived thresholds for SLA badge status
-_UPTIME_WARNING_PCT: float = 99.5      # below this → WARNING
-_UPTIME_CRITICAL_PCT: float = 99.0     # below this → BREACH
+# A value above its target but within this multiple is a WARNING; beyond it, a BREACH.
+_WARNING_MULTIPLIER: float = 2.0
 
-# Latency multipliers that promote a badge from OK → WARNING / BREACH
-_LATENCY_WARNING_MULTIPLIER: float = 1.5   # 1.5× target → WARNING
-_LATENCY_BREACH_MULTIPLIER: float = 2.0    # 2×   target → BREACH
+# Card status thresholds
+_API_DEGRADED_S: float = 1.0         # API P99 above this -> Degraded
+_DB_DEGRADED_S: float = 0.5          # Postgres round trip above this -> Degraded
+_MODEL_DOWN_SUCCESS_RATIO: float = 0.5   # fewer successful calls than this -> Down
 
-# Kafka PRD targets (Section 13 — Success Metrics)
-_KAFKA_DEV_TARGET_EPS: float = 10_000.0  # > 10 000 events/second in dev
+# Latency trend
+_TREND_HOURS: int = 12
+_TREND_STEP_SECONDS: int = 3600
+_TREND_WINDOW: str = "1h"
 
-# Latency trend window
-_LATENCY_TREND_HOURS: int = 12
+# Audit log
+_AUDIT_SCAN_ROWS: int = 500          # newest prediction rows inspected for slow ones
+_SLOW_PREDICTION_MS: float = 300.0   # "slow" is far above normal, so the panel is not flooded
 
-# Regions surfaced in the Global Latency (P99) chart
-_REGIONS: List[str] = ["EU-CENTRAL-1", "US-EAST-1"]
-
-# Service names that map to the NFR badges.
-# These must match the service_name values seeded in infrastructure_metrics.
-_SERVICE_KAFKA: str = "Kafka Cluster"
-_SERVICE_ML: str = "ML Inference"
-_SERVICE_CORE_API: str = "Core API"
-
-# Audit log level pool for mock entries
-_AUDIT_LEVELS: List[str] = ["INFO", "WARN", "ERROR", "TRACE", "RUNNING"]
+_GIB: float = 1024.0 ** 3            # memory is reported in GiB, like Task Manager
 
 
 # ---------------------------------------------------------------------------
-# Lazy model imports — prevents circular imports while keeping the service
-# decoupled from db/ model definitions.
+# PromQL
+# ---------------------------------------------------------------------------
+
+def _p99(metric: str, selector: str = "") -> str:
+    return f"histogram_quantile(0.99, sum by (le) (rate({metric}_bucket{selector}[5m])))"
+
+
+def _success_ratio(model: str) -> str:
+    """Share of model calls (last 24 h) that returned a result."""
+    errors = f'sum(increase(adai_ml_inference_errors_total{{model="{model}"}}[24h])) or vector(0)'
+    calls = f'sum(increase(adai_ml_inference_seconds_count{{model="{model}"}}[24h]))'
+    return f"1 - (({errors}) / {calls})"
+
+
+_Q_CTR_P99 = _p99("adai_ml_inference_seconds", '{model="ctr"}')
+_Q_FRAUD_P99 = _p99("adai_ml_inference_seconds", '{model="fraud"}')
+_Q_RECO_P99 = _p99("adai_ml_inference_seconds", '{model="recommendation"}')
+_Q_DECISION_P99 = _p99("adai_ad_decision_seconds")
+_Q_PERSIST_P99 = _p99("adai_event_to_persist_seconds")
+_Q_API_P99 = _p99("http_request_duration_seconds", '{job="adai-api"}')
+_Q_API_SCRAPE = 'scrape_duration_seconds{job="adai-api"}'
+_Q_API_UP = 'up{job="adai-api"}'
+_Q_API_AVAIL = 'avg_over_time(up{job="adai-api"}[24h])'
+_Q_RUNNER_UP = 'up{job="adai-runner"}'
+_Q_RUNNER_AVAIL = 'avg_over_time(up{job="adai-runner"}[24h])'
+_Q_EVENTS_RATE = 'sum(rate(adai_events_persisted_total{kind="ml_prediction_logs"}[1m]))'
+_Q_CPU = "adai_host_cpu_percent"
+_Q_MEMORY = "adai_host_memory_bytes"
+_Q_TREND = (
+    "histogram_quantile(0.99, sum by (le, region) "
+    f"(increase(adai_ad_decision_seconds_bucket[{_TREND_WINDOW}])))"
+)
+
+
+# ---------------------------------------------------------------------------
+# Lazy model import — avoids circular imports, same pattern as the other services
 # ---------------------------------------------------------------------------
 
 def _models():
-    """Return ORM model classes at call time to avoid circular imports."""
-    from app.db.models import (  # noqa: PLC0415
-        FraudEvent,
-        InfrastructureMetric,
+    from app.db.models import FraudEvent, MLPredictionLog  # noqa: PLC0415
+    return FraudEvent, MLPredictionLog
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+_last_warning_at: float = 0.0
+
+
+def _warn_unavailable(exc: Exception) -> None:
+    """Log at most once every 30 s; the WebSocket asks every few seconds."""
+    global _last_warning_at
+    now = time.monotonic()
+    if now - _last_warning_at >= 30.0:
+        _last_warning_at = now
+        logger.warning("Prometheus unavailable, reporting unknown: %s", exc)
+
+
+class _Prom:
+    """Runs PromQL for one request and remembers whether Prometheus answered."""
+
+    def __init__(self) -> None:
+        self.unavailable = False
+
+    async def scalar(self, expr: str) -> Optional[float]:
+        samples = await self.vector(expr)
+        return prom.first_value(samples)
+
+    async def vector(self, expr: str) -> List[Sample]:
+        try:
+            return await prom.query(expr)
+        except PrometheusUnavailable as exc:
+            self.unavailable = True
+            _warn_unavailable(exc)
+            return []
+
+
+def _ms(seconds: Optional[float]) -> Optional[float]:
+    return None if seconds is None else seconds * 1000.0
+
+
+def _sla_status(value: Optional[float], target: float) -> str:
+    """OK within target, WARNING up to 2x target, BREACH beyond, UNKNOWN if not measured."""
+    if value is None:
+        return "UNKNOWN"
+    if value <= target:
+        return "OK"
+    if value <= target * _WARNING_MULTIPLIER:
+        return "WARNING"
+    return "BREACH"
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _card(
+    name: str,
+    status: str,
+    uptime: Optional[float],
+    latency_ms: Optional[float],
+    now: datetime,
+) -> ServiceHealthResponse:
+    uptime_pct = 0.0 if uptime is None else max(0.0, min(100.0, uptime * 100.0))
+    return ServiceHealthResponse(
+        service_name=name,
+        status=status,
+        uptime=round(uptime_pct, 3),
+        latency_ms=round(latency_ms or 0.0, 2),
+        last_heartbeat=now,
     )
-    return FraudEvent, InfrastructureMetric
 
 
-# ---------------------------------------------------------------------------
-# Cache helper stubs  (Redis-ready)
-# ---------------------------------------------------------------------------
-
-async def _cache_get(key: str) -> Optional[str]:
-    """
-    Redis GET stub.
-
-    Replace with:
-        value = await redis_client.get(key)
-        return value.decode() if value else None
-    """
-    return None  # pragma: no cover
-
-
-async def _cache_set(key: str, value: str, ttl_seconds: int = 30) -> None:
-    """
-    Redis SET stub.
-
-    Replace with:
-        await redis_client.setex(key, ttl_seconds, value)
-    """
-    return  # pragma: no cover
-
-
-# ---------------------------------------------------------------------------
-# Kafka helper stub  (Kafka-ready)
-# ---------------------------------------------------------------------------
-
-async def _publish_event(topic: str, payload: dict) -> None:
-    """
-    AIOKafka producer stub.
-
-    Replace with:
-        await kafka_producer.send_and_wait(topic, value=json.dumps(payload).encode())
-    """
-    return  # pragma: no cover
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-def _sla_status_from_uptime(uptime: float) -> str:
-    """
-    Derive a badge status string from a raw uptime percentage.
-
-    Parameters
-    ----------
-    uptime : float
-        Uptime percentage, 0–100.
-
-    Returns
-    -------
-    str
-        "OK" | "WARNING" | "BREACH"
-    """
-    if uptime >= _UPTIME_WARNING_PCT:
-        return "OK"
-    if uptime >= _UPTIME_CRITICAL_PCT:
-        return "WARNING"
-    return "BREACH"
-
-
-def _sla_status_from_latency(latency_ms: float, target_ms: float) -> str:
-    """
-    Derive a badge status string by comparing observed latency to a target.
-
-    Parameters
-    ----------
-    latency_ms : float
-        Observed latency in milliseconds.
-    target_ms : float
-        PRD-defined SLA target in milliseconds.
-
-    Returns
-    -------
-    str
-        "OK" | "WARNING" | "BREACH"
-    """
-    if latency_ms <= target_ms:
-        return "OK"
-    if latency_ms <= target_ms * _LATENCY_BREACH_MULTIPLIER:
-        return "WARNING"
-    return "BREACH"
+def _model_status(
+    p99_ms: Optional[float],
+    success: Optional[float],
+    runner_up: Optional[float],
+) -> str:
+    if p99_ms is None:
+        return "Down" if runner_up is not None and runner_up < 1 else "Unknown"
+    if success is not None and success < _MODEL_DOWN_SUCCESS_RATIO:
+        return "Down"
+    return "Healthy" if p99_ms <= _ML_TARGET_MS else "Degraded"
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +207,7 @@ def _sla_status_from_latency(latency_ms: float, target_ms: float) -> str:
 
 class SystemHealthService:
     """
-    Encapsulates all infrastructure-health queries for the System Health module.
+    Encapsulates all infrastructure-health reads for the System Health module.
 
     Parameters
     ----------
@@ -194,56 +219,93 @@ class SystemHealthService:
         self._db = db
 
     # ------------------------------------------------------------------
+    # Postgres probe
+    # ------------------------------------------------------------------
+
+    async def _probe_database(self) -> Optional[float]:
+        """Round-trip time of SELECT 1 in seconds, or None if the query failed."""
+        started = time.perf_counter()
+        try:
+            await self._db.execute(text("SELECT 1"))
+        except Exception:
+            logger.exception("PostgreSQL probe failed")
+            return None
+        return time.perf_counter() - started
+
+    # ------------------------------------------------------------------
     # 1. Service Health Cards
     # ------------------------------------------------------------------
 
     async def get_service_cards(self) -> List[ServiceHealthResponse]:
         """
-        Return the latest heartbeat record for every registered service,
-        sorted alphabetically by service name.
+        One card per component that is actually deployed, sorted by name.
 
-        Query strategy: subquery to find max(heartbeat_timestamp) per
-        service_name, then join back to retrieve the full row.  This is
-        the same pattern used in DashboardService.get_system_health().
+        Core API          availability and P99 of the API (Prometheus)
+        Event Pipeline    the runner process: up/down, throughput, decision P99
+        ML Inference      CTR model: P99 and call success rate
+        Fraud Detection   fraud model: P99 and call success rate
+        Recommendation Engine   recommender: P99 and call success rate
+        PostgreSQL        live SELECT 1 round trip from this API
 
-        Returns
-        -------
-        List[ServiceHealthResponse]
+        Kafka and Redis are not deployed, so they have no card.  When they are
+        added and expose metrics, add their entries here.
         """
-        FraudEvent, InfrastructureMetric = _models()
-        db = self._db
+        p = _Prom()
+        now = datetime.now(timezone.utc)
 
-        # Subquery: latest heartbeat timestamp per service
-        latest_sub = (
-            select(
-                InfrastructureMetric.service_name,
-                func.max(InfrastructureMetric.heartbeat_timestamp).label("latest_ts"),
-            )
-            .group_by(InfrastructureMetric.service_name)
-            .subquery()
+        (
+            api_up, api_avail, api_p99, api_scrape,
+            runner_up, runner_avail, events_rate, decision_p99,
+            ctr_p99, fraud_p99, reco_p99,
+            ctr_ok, fraud_ok, reco_ok,
+            db_seconds,
+        ) = await asyncio.gather(
+            p.scalar(_Q_API_UP), p.scalar(_Q_API_AVAIL),
+            p.scalar(_Q_API_P99), p.scalar(_Q_API_SCRAPE),
+            p.scalar(_Q_RUNNER_UP), p.scalar(_Q_RUNNER_AVAIL),
+            p.scalar(_Q_EVENTS_RATE), p.scalar(_Q_DECISION_P99),
+            p.scalar(_Q_CTR_P99), p.scalar(_Q_FRAUD_P99), p.scalar(_Q_RECO_P99),
+            p.scalar(_success_ratio("ctr")),
+            p.scalar(_success_ratio("fraud")),
+            p.scalar(_success_ratio("recommendation")),
+            self._probe_database(),
         )
 
-        result = await db.execute(
-            select(InfrastructureMetric)
-            .join(
-                latest_sub,
-                (InfrastructureMetric.service_name == latest_sub.c.service_name)
-                & (InfrastructureMetric.heartbeat_timestamp == latest_sub.c.latest_ts),
-            )
-            .order_by(InfrastructureMetric.service_name)
-        )
-        metrics = result.scalars().all()
+        # Core API: real request P99, or Prometheus's own scrape time when idle.
+        api_latency_s = api_p99 if api_p99 is not None else api_scrape
+        if api_up is None:
+            api_status = "Unknown"
+        elif api_up < 1:
+            api_status = "Down"
+        else:
+            api_status = "Degraded" if (api_latency_s or 0.0) > _API_DEGRADED_S else "Healthy"
 
-        return [
-            ServiceHealthResponse(
-                service_name=m.service_name,
-                status=m.status,
-                uptime=float(m.uptime),
-                latency_ms=float(m.latency_ms),
-                last_heartbeat=m.heartbeat_timestamp,
-            )
-            for m in metrics
+        # Event pipeline: the runner stands in for the live ad-serving path.
+        if runner_up is None:
+            pipeline_status = "Unknown"
+        elif runner_up < 1:
+            pipeline_status = "Down"
+        elif not events_rate or events_rate <= 0:
+            pipeline_status = "Degraded"   # process is up but nothing is being persisted
+        else:
+            pipeline_status = "Healthy"
+
+        # PostgreSQL: a failed probe is Down; a slow one is Degraded.
+        if db_seconds is None:
+            db_status = "Down"
+        else:
+            db_status = "Degraded" if db_seconds > _DB_DEGRADED_S else "Healthy"
+
+        cards = [
+            _card("Core API", api_status, api_avail, _ms(api_latency_s), now),
+            _card("Event Pipeline", pipeline_status, runner_avail, _ms(decision_p99), now),
+            _card("ML Inference", _model_status(_ms(ctr_p99), ctr_ok, runner_up), ctr_ok, _ms(ctr_p99), now),
+            _card("Fraud Detection", _model_status(_ms(fraud_p99), fraud_ok, runner_up), fraud_ok, _ms(fraud_p99), now),
+            _card("Recommendation Engine", _model_status(_ms(reco_p99), reco_ok, runner_up), reco_ok, _ms(reco_p99), now),
+            # Uptime for PostgreSQL is the result of this one probe (no history yet).
+            _card("PostgreSQL", db_status, 0.0 if db_seconds is None else 1.0, _ms(db_seconds), now),
         ]
+        return sorted(cards, key=lambda c: c.service_name)
 
     # ------------------------------------------------------------------
     # 2. NFR Badges
@@ -251,79 +313,28 @@ class SystemHealthService:
 
     async def get_nfr_badges(self) -> NFRBadgeResponse:
         """
-        Compute the three NFR SLA badge values shown at the top of the
-        System Health page (Bid Response < 100 ms, ML Inference < 30 ms,
-        Dashboard Lag < 3 s).
+        The three SLA pills, each a P99 over the last 5 minutes.
 
-        Each badge value is the latest latency_ms for the corresponding
-        service, read from infrastructure_metrics.  Status is derived by
-        comparing the observed value to the PRD-defined target.
-
-        Returns
-        -------
-        NFRBadgeResponse
+        bid_engine_sla   P99 of one full ad decision (CTR + fraud + recommendation), ms
+        ml_sla           P99 of the CTR model call, ms
+        dashboard_sla    P99 of the time from an event's decision to its commit
+                         in Postgres, seconds.  This is the write side of the
+                         dashboard lag; the WebSocket push interval is added
+                         on top of it.
         """
-        FraudEvent, InfrastructureMetric = _models()
-        db = self._db
-
-        # Helper: fetch the latest latency_ms for a named service
-        async def _latest_latency(service_name: str) -> float:
-            r = await db.execute(
-                select(InfrastructureMetric.latency_ms)
-                .where(InfrastructureMetric.service_name == service_name)
-                .order_by(desc(InfrastructureMetric.heartbeat_timestamp))
-                .limit(1)
-            )
-            return float(r.scalar_one_or_none() or 0.0)
-
-        # Helper: fetch the latest uptime for a named service
-        async def _latest_uptime(service_name: str) -> float:
-            r = await db.execute(
-                select(InfrastructureMetric.uptime)
-                .where(InfrastructureMetric.service_name == service_name)
-                .order_by(desc(InfrastructureMetric.heartbeat_timestamp))
-                .limit(1)
-            )
-            return float(r.scalar_one_or_none() or 100.0)
-
-        # Bid Engine SLA — Core API latency vs 100 ms target
-        bid_latency = await _latest_latency(_SERVICE_CORE_API)
-        bid_uptime = await _latest_uptime(_SERVICE_CORE_API)
-
-        # ML Inference SLA — ML Inference service latency vs 30 ms target
-        ml_latency = await _latest_latency(_SERVICE_ML)
-        ml_uptime = await _latest_uptime(_SERVICE_ML)
-
-        # Dashboard SLA — convert Kafka lag (ms) to seconds for the 3 s target
-        kafka_latency_ms = await _latest_latency(_SERVICE_KAFKA)
-        dashboard_lag_s = round(kafka_latency_ms / 1000, 3)
-        kafka_uptime = await _latest_uptime(_SERVICE_KAFKA)
-
-        # Derive statuses — prefer latency-based check when latency data
-        # exists, fall back to uptime-based check.
-        bid_status = (
-            _sla_status_from_latency(bid_latency, _BID_ENGINE_TARGET_MS)
-            if bid_latency > 0
-            else _sla_status_from_uptime(bid_uptime)
+        p = _Prom()
+        bid_s, ml_s, lag_s = await asyncio.gather(
+            p.scalar(_Q_DECISION_P99), p.scalar(_Q_CTR_P99), p.scalar(_Q_PERSIST_P99),
         )
-        ml_status = (
-            _sla_status_from_latency(ml_latency, _ML_INFERENCE_TARGET_MS)
-            if ml_latency > 0
-            else _sla_status_from_uptime(ml_uptime)
-        )
-        dashboard_status = (
-            _sla_status_from_latency(dashboard_lag_s * 1000, _DASHBOARD_LAG_TARGET_S * 1000)
-            if dashboard_lag_s > 0
-            else _sla_status_from_uptime(kafka_uptime)
-        )
+        bid_ms, ml_ms = _ms(bid_s), _ms(ml_s)
 
         return NFRBadgeResponse(
-            bid_engine_sla=round(bid_latency, 2),
-            ml_sla=round(ml_latency, 2),
-            dashboard_sla=round(dashboard_lag_s, 3),
-            bid_engine_status=bid_status,
-            ml_status=ml_status,
-            dashboard_status=dashboard_status,
+            bid_engine_sla=round(bid_ms or 0.0, 1),
+            ml_sla=round(ml_ms or 0.0, 1),
+            dashboard_sla=round(lag_s or 0.0, 2),
+            bid_engine_status=_sla_status(bid_ms, _BID_TARGET_MS),
+            ml_status=_sla_status(ml_ms, _ML_TARGET_MS),
+            dashboard_status=_sla_status(lag_s, _LAG_TARGET_S),
         )
 
     # ------------------------------------------------------------------
@@ -332,280 +343,170 @@ class SystemHealthService:
 
     async def get_latency_trend(self) -> List[LatencyTrendResponse]:
         """
-        Return P99 latency time-series for each deployment region over
-        the last 12 hours.
+        Hourly P99 of the ad-decision time over the last 12 hours, one entry
+        per region label.  Timestamps are UTC "HH:MM".
 
-        Strategy: infrastructure_metrics stores a latency_ms snapshot per
-        heartbeat.  We bucket by hour and take the P99 approximation as
-        max(latency_ms) within each bucket — a conservative but correct
-        proxy before a dedicated time-series store is in place.
-
-        One LatencyTrendResponse is returned per region.  If a region has
-        no rows for a given bucket, that bucket is omitted from the list
-        (sparse series — the frontend interpolates).
-
-        Returns
-        -------
-        List[LatencyTrendResponse]
-            One entry per region defined in _REGIONS.
+        History exists only from the moment Prometheus started scraping, so the
+        series is short at first.  With no data the list is empty.
         """
-        FraudEvent, InfrastructureMetric = _models()
-        db = self._db
-        now = datetime.now(timezone.utc)
-        since = now - timedelta(hours=_LATENCY_TREND_HOURS)
+        end = time.time()
+        start = end - _TREND_HOURS * 3600
+        try:
+            series = await prom.query_range(_Q_TREND, start, end, _TREND_STEP_SECONDS)
+        except PrometheusUnavailable as exc:
+            _warn_unavailable(exc)
+            return []
 
-        # Truncate heartbeat_timestamp to the hour for bucketing
-        hour_bucket = func.date_trunc("hour", InfrastructureMetric.heartbeat_timestamp)
-
-        # Each region is encoded as a suffix in service_name, e.g.
-        # "Core API (EU-CENTRAL-1)".  If the seed script uses plain names,
-        # we fall back to splitting across all services and grouping by hour.
-        # This query aggregates across all services per hour — a reasonable
-        # P99 proxy for overall platform latency.
-        result = await db.execute(
-            select(
-                hour_bucket.label("hour"),
-                func.max(InfrastructureMetric.latency_ms).label("p99_ms"),
-            )
-            .where(InfrastructureMetric.heartbeat_timestamp >= since)
-            .group_by(hour_bucket)
-            .order_by(hour_bucket)
-        )
-        rows = result.all()
-
-        # If no time-series data exists yet, return a clearly-labelled
-        # empty list rather than raising — the frontend handles empty state.
-        if not rows:
-            logger.warning(
-                "get_latency_trend: no rows found in infrastructure_metrics "
-                "within the last %d hours; returning empty series.",
-                _LATENCY_TREND_HOURS,
-            )
-            return [
-                LatencyTrendResponse(region=region, timestamps=[], latency_p99_ms=[])
-                for region in _REGIONS
-            ]
-
-        # Build shared time axis and p99 series
-        timestamps: List[str] = []
-        p99_values: List[float] = []
-        for row in rows:
-            timestamps.append(row.hour.strftime("%H:%M") if row.hour else "")
-            p99_values.append(round(float(row.p99_ms or 0.0), 2))
-
-        # Return one series per region.
-        # When region-specific columns are added to the model, replace the
-        # shared series with per-region queries.
-        trend_list: List[LatencyTrendResponse] = []
-        for i, region in enumerate(_REGIONS):
-            # Offset secondary regions slightly so the chart renders two
-            # distinct lines from the same data source.  Replace with a
-            # real per-region query once the schema supports it.
-            if i == 0:
-                series = p99_values
-            else:
-                # Secondary region — apply a fixed jitter so the line is
-                # visually distinct (±15 ms) until real region data lands.
-                series = [
-                    round(max(0.0, v + random.uniform(-15.0, 15.0)), 2)
-                    for v in p99_values
-                ]
-            trend_list.append(
+        trend: List[LatencyTrendResponse] = []
+        for labels, points in sorted(series, key=lambda s: s[0].get("region", "")):
+            trend.append(
                 LatencyTrendResponse(
-                    region=region,
-                    timestamps=timestamps,
-                    latency_p99_ms=series,
+                    region=labels.get("region", "unknown"),
+                    timestamps=[
+                        datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M")
+                        for ts, _ in points
+                    ],
+                    latency_p99_ms=[round(value * 1000.0, 2) for _, value in points],
                 )
             )
-
-        return trend_list
+        return trend
 
     # ------------------------------------------------------------------
-    # 4. Kafka Event Throughput
+    # 4. Event throughput  (route is still /kafka-throughput)
     # ------------------------------------------------------------------
 
     async def get_kafka_throughput(self) -> KafkaThroughputResponse:
         """
-        Return current Kafka pipeline throughput vs the PRD-defined dev
-        target of 10 000 events per second.
-
-        Strategy: the Kafka Cluster service row in infrastructure_metrics
-        stores latency_ms as the consumer lag proxy.  We derive a synthetic
-        events_per_second from the ratio of uptime to lag — a placeholder
-        until the AIOKafka consumer reports actual throughput.
-
-        When the Kafka consumer is wired up, replace the body of this
-        method with a Redis GET on the key "kafka:eps" that the consumer
-        updates every second.
-
-        Returns
-        -------
-        KafkaThroughputResponse
+        Events per second persisted by the pipeline, against the 10,000/s dev
+        target.  Kafka is not deployed yet, so this counts rows the runner
+        commits to ml_prediction_logs.
         """
-        FraudEvent, InfrastructureMetric = _models()
-        db = self._db
-
-        result = await db.execute(
-            select(
-                InfrastructureMetric.latency_ms,
-                InfrastructureMetric.uptime,
-            )
-            .where(InfrastructureMetric.service_name == _SERVICE_KAFKA)
-            .order_by(desc(InfrastructureMetric.heartbeat_timestamp))
-            .limit(1)
-        )
-        row = result.first()
-
-        if row is None:
-            # No Kafka row seeded yet — return zeros
-            return KafkaThroughputResponse(
-                events_per_second=0.0,
-                target=_KAFKA_DEV_TARGET_EPS,
-                above_target=False,
-            )
-
-        # Synthetic EPS derivation:
-        # A healthy Kafka cluster with uptime ≈ 100% and low lag produces
-        # throughput well above the 10 K dev target.  Scale linearly:
-        #   EPS = (uptime / 100) * 15 000 * (1 - lag_penalty)
-        # where lag_penalty = min(1, latency_ms / 1000).
-        uptime: float = float(row.uptime or 100.0)
-        lag_ms: float = float(row.latency_ms or 0.0)
-        lag_penalty: float = min(1.0, lag_ms / 1000.0)
-        events_per_second: float = round(
-            (uptime / 100.0) * 15_000.0 * (1.0 - lag_penalty), 2
-        )
-        above_target: bool = events_per_second >= _KAFKA_DEV_TARGET_EPS
-
+        eps = await _Prom().scalar(_Q_EVENTS_RATE) or 0.0
         return KafkaThroughputResponse(
-            events_per_second=events_per_second,
-            target=_KAFKA_DEV_TARGET_EPS,
-            above_target=above_target,
+            events_per_second=round(eps, 2),
+            target=_EVENTS_TARGET_EPS,
+            above_target=eps >= _EVENTS_TARGET_EPS,
         )
 
     # ------------------------------------------------------------------
-    # 5. Live Audit Log
+    # 5. Live Audit Log  (Option A: built from existing tables)
     # ------------------------------------------------------------------
 
     async def get_audit_log(self, limit: int = 50) -> List[AuditLogEntry]:
         """
-        Return the most recent structured audit log entries.
+        Newest-first audit lines built from rows that already exist:
 
-        Strategy: derive log entries from the latest infrastructure_metrics
-        rows — each heartbeat row is surfaced as an INFO or WARN log line
-        depending on status.  This gives a realistic scrolling terminal
-        without requiring a separate audit_logs table.
+        fraud_events        every flagged event, level from its severity
+        ml_prediction_logs  only unusually slow predictions
 
-        When a dedicated audit_logs table is added, replace the query body
-        — the method signature and AuditLogEntry schema are stable.
+        When a dedicated audit_logs table is added, replace the body of this
+        method; the signature and the AuditLogEntry schema stay the same.
 
-        Parameters
-        ----------
-        limit : int
-            Maximum number of log entries to return.  Defaults to 50.
-
-        Returns
-        -------
-        List[AuditLogEntry]
+        The synthetic generator stamps events up to a session length ahead of
+        the moment they are written, so each timestamp is capped at "now".
         """
-        FraudEvent, InfrastructureMetric = _models()
+        FraudEvent, MLPredictionLog = _models()
         db = self._db
-
-        result = await db.execute(
-            select(InfrastructureMetric)
-            .order_by(desc(InfrastructureMetric.heartbeat_timestamp))
-            .limit(limit)
-        )
-        metrics = result.scalars().all()
-
+        now = datetime.now(timezone.utc)
         entries: List[AuditLogEntry] = []
-        for m in metrics:
-            # Derive a log level from the service status
-            if m.status == "Healthy":
-                level = "INFO"
-                message = (
-                    f"{m.service_name} heartbeat OK — "
-                    f"latency {m.latency_ms:.1f} ms, uptime {m.uptime:.3f}%."
-                )
-            elif m.status == "Degraded":
-                level = "WARN"
-                message = (
-                    f"{m.service_name} is DEGRADED — "
-                    f"latency {m.latency_ms:.1f} ms exceeds SLA target. "
-                    "Monitoring sub-processes."
-                )
-            else:
-                level = "ERROR"
-                message = (
-                    f"{m.service_name} is DOWN — "
-                    f"last known latency {m.latency_ms:.1f} ms. "
-                    "Escalation triggered."
-                )
 
+        fraud_rows = (
+            await db.execute(select(FraudEvent).order_by(desc(FraudEvent.event_id)).limit(limit))
+        ).scalars().all()
+        for row in fraud_rows:
+            severity = (row.severity or "").upper()
+            level = "ERROR" if severity == "CRITICAL" else "WARN" if severity == "HIGH" else "INFO"
             entries.append(
                 AuditLogEntry(
-                    timestamp=m.heartbeat_timestamp,
-                    service_name=m.service_name,
+                    timestamp=min(_aware(row.timestamp), now),
+                    service_name="Fraud Detection",
                     level=level,
-                    message=message,
+                    message=(
+                        f"Fraud flagged: {row.fraud_category} from {row.ip_address} "
+                        f"(score {row.fraud_score:.2f}, {row.status})"
+                    ),
                 )
             )
 
-        return entries
+        # Look only at the newest rows (primary-key order) so this stays cheap on a big table.
+        newest = select(MLPredictionLog).order_by(desc(MLPredictionLog.prediction_id)).limit(_AUDIT_SCAN_ROWS).subquery()
+        recent = aliased(MLPredictionLog, newest)
+        slow_rows = (
+            await db.execute(
+                select(recent)
+                .where(recent.inference_latency_ms >= _SLOW_PREDICTION_MS)
+                .order_by(desc(recent.prediction_id))
+                .limit(limit)
+            )
+        ).scalars().all()
+        for row in slow_rows:
+            entries.append(
+                AuditLogEntry(
+                    timestamp=min(_aware(row.timestamp), now),
+                    service_name="ML Inference",
+                    level="WARN",
+                    message=(
+                        f"Slow prediction for event {row.event_id or row.prediction_id}: "
+                        f"{row.inference_latency_ms:.0f} ms (target {_ML_TARGET_MS:.0f} ms)"
+                    ),
+                )
+            )
+
+        entries.sort(key=lambda e: e.timestamp, reverse=True)
+        return entries[:limit]
 
     # ------------------------------------------------------------------
-    # 6. Live Snapshot  (used by WebSocket push loop)
+    # 6. Live Snapshot  (used by the WebSocket push loop)
     # ------------------------------------------------------------------
 
     async def get_live_snapshot(self) -> SystemLiveUpdate:
         """
-        Lightweight snapshot for the WebSocket push loop.
+        Snapshot pushed to every connected dashboard every few seconds.
 
-        Queries are intentionally minimal — this method is called every
-        5 seconds per connected client, so each query must be O(1) or
-        bounded by a small LIMIT.
-
-        Returns
-        -------
-        SystemLiveUpdate
+        Every Prometheus query is cached for 2 s, so the cost does not grow
+        with the number of connected clients.
         """
-        FraudEvent, InfrastructureMetric = _models()
-        db = self._db
+        FraudEvent, _ = _models()
+        p = _Prom()
         now = datetime.now(timezone.utc)
-        window_15m = now - timedelta(minutes=15)
-        window_1m = now - timedelta(minutes=1)
 
-        # events_per_second — count of FraudEvent rows in last 60 s as a
-        # proxy until the Kafka consumer publishes to Redis.
-        eps_r = await db.execute(
-            select(func.count())
-            .select_from(FraudEvent)
-            .where(FraudEvent.timestamp >= window_1m)
-        )
-        eps_raw: int = eps_r.scalar_one() or 0
-        events_per_second: float = round(eps_raw / 60.0, 2)
+        async def pending_alerts() -> int:
+            since = datetime.fromtimestamp(time.time() - 15 * 60, tz=timezone.utc)
+            result = await self._db.execute(
+                select(func.count())
+                .select_from(FraudEvent)
+                .where(FraudEvent.timestamp >= since)
+                .where(FraudEvent.status == "Pending")
+            )
+            return result.scalar_one() or 0
 
-        # active_alerts — unresolved fraud events in the last 15 minutes
-        alerts_r = await db.execute(
-            select(func.count())
-            .select_from(FraudEvent)
-            .where(FraudEvent.timestamp >= window_15m)
-            .where(FraudEvent.status == "Pending")
+        eps, ctr_p99, cpu, memory, alerts = await asyncio.gather(
+            p.scalar(_Q_EVENTS_RATE),
+            p.scalar(_Q_CTR_P99),
+            p.vector(_Q_CPU),
+            p.vector(_Q_MEMORY),
+            pending_alerts(),
         )
-        active_alerts: int = alerts_r.scalar_one() or 0
 
-        # ml_latency — latest latency_ms for the ML Inference service
-        ml_r = await db.execute(
-            select(InfrastructureMetric.latency_ms)
-            .where(InfrastructureMetric.service_name == _SERVICE_ML)
-            .order_by(desc(InfrastructureMetric.heartbeat_timestamp))
-            .limit(1)
-        )
-        ml_latency: float = float(ml_r.scalar_one_or_none() or 0.0)
+        cores: List[float] = [
+            round(value, 1)
+            for labels, value in sorted(cpu, key=lambda s: int(s[0].get("core", 0)))
+        ]
+        by_type: Dict[str, float] = {labels.get("type", ""): value for labels, value in memory}
+
+        def gib(kind: str) -> Optional[float]:
+            return round(by_type[kind] / _GIB, 2) if kind in by_type else None
 
         return SystemLiveUpdate(
-            events_per_second=events_per_second,
-            active_alerts=active_alerts,
-            ml_latency=ml_latency,
+            events_per_second=round(eps or 0.0, 2),
+            active_alerts=alerts,
+            ml_latency=round(_ms(ctr_p99) or 0.0, 1),
+            cpu_percent=round(sum(cores) / len(cores), 1) if cores else None,
+            cpu_cores=cores,
+            memory_total_gb=gib("total"),
+            memory_used_gb=gib("used"),
+            memory_available_gb=gib("available"),
+            memory_cached_gb=gib("cached"),
+            metrics_available=not p.unavailable,
             timestamp=now,
         )

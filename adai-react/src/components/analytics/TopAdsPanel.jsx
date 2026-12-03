@@ -2,7 +2,6 @@
 // Bento row 2 (5/12 cols) — Top Performing Ads with hover tooltips.
 
 import { useState, useEffect } from 'react';
-import { useAnalytics } from '@/hooks/useAnalytics';
 import AdTooltip from './AdTooltip';
 
 const RANK_COLORS = ['text-yellow-400', 'text-slate-300', 'text-orange-400', 'text-purple-400', 'text-blue-400'];
@@ -22,8 +21,7 @@ const getBarOpacity = (rank) => {
   return 'opacity-50';
 };
 
-export default function TopAdsPanel() {
-  const { topAds, loading, error } = useAnalytics();
+export default function TopAdsPanel({ topAds, loading, error }) {
   const [tooltipAd, setTooltipAd] = useState(null);
 
   useEffect(() => {

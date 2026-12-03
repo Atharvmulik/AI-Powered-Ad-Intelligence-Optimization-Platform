@@ -1,9 +1,8 @@
 // src/components/analytics/DataExportConsole.jsx
 // Left panel of the export+fraud row — checkboxes for report sections
 // and a button to open the Schedule Weekly Export modal.
-// Props: selectedExports, onCheckboxChange, onScheduleOpen
-
-import { exportCSV, exportPDF, exportExcel, scheduleExport } from '@/services/analyticsService';
+// Props: selectedExports, onCheckboxChange, onScheduleOpen, onExportCSV, onExportPDF, onExportExcel
+// The page owns the export handlers so every download uses the chosen period and ticked sections.
 
 const EXPORT_OPTIONS = [
   'Campaign Performance Metrics',
@@ -12,24 +11,14 @@ const EXPORT_OPTIONS = [
   'AI Forecasting & Trends',
 ];
 
-export default function DataExportConsole({ selectedExports, onCheckboxChange, onScheduleOpen }) {
-  const handleExportCSV = async () => {
-    await exportCSV();
-  };
-
-  const handleExportPDF = async () => {
-    await exportPDF();
-  };
-
-  const handleExportExcel = async () => {
-    await exportExcel();
-  };
-
-  const handleSchedule = async () => {
-    await scheduleExport();
-    onScheduleOpen();
-  };
-
+export default function DataExportConsole({
+  selectedExports,
+  onCheckboxChange,
+  onScheduleOpen,
+  onExportCSV,
+  onExportPDF,
+  onExportExcel,
+}) {
   return (
     <div className="col-span-12 lg:col-span-4 bg-surface-container-low border border-outline-variant rounded-xl p-6 flex flex-col">
       <h3 className="text-on-surface font-bold mb-6 text-title-lg">Data Export Console</h3>
@@ -58,19 +47,19 @@ export default function DataExportConsole({ selectedExports, onCheckboxChange, o
           <p className="text-xs text-on-surface-variant font-bold uppercase mb-3 font-mono">Export Now</p>
           <div className="flex gap-2">
             <button
-              onClick={handleExportCSV}
+              onClick={onExportCSV}
               className="flex-1 py-2 text-xs font-bold bg-surface-container-highest border border-outline-variant rounded hover:bg-surface-bright transition-all"
             >
               CSV
             </button>
             <button
-              onClick={handleExportPDF}
+              onClick={onExportPDF}
               className="flex-1 py-2 text-xs font-bold bg-surface-container-highest border border-outline-variant rounded hover:bg-surface-bright transition-all"
             >
               PDF
             </button>
             <button
-              onClick={handleExportExcel}
+              onClick={onExportExcel}
               className="flex-1 py-2 text-xs font-bold bg-surface-container-highest border border-outline-variant rounded hover:bg-surface-bright transition-all"
             >
               Excel
@@ -82,7 +71,7 @@ export default function DataExportConsole({ selectedExports, onCheckboxChange, o
         <div className="pt-6 border-t border-outline-variant/30 mt-auto">
           <p className="text-xs text-on-surface-variant font-bold uppercase mb-4 font-mono">Automation</p>
           <button
-            onClick={handleSchedule}
+            onClick={onScheduleOpen}
             className="w-full py-3 bg-surface-container-highest rounded border border-outline-variant flex items-center justify-between px-4 hover:bg-surface-bright transition-all group"
           >
             <span className="flex items-center gap-2 text-sm font-medium">

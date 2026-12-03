@@ -1,7 +1,6 @@
 // src/components/analytics/ClickDistribution.jsx
 // Bento row 1 (right 4/12 cols) — Click Distribution donut + channel bars.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
 
 const SEGMENT_COLORS = [
   { stroke: '#571bc1', bar: 'bg-primary',   label: 'text-primary' },
@@ -32,8 +31,7 @@ function buildDonutSegments(channels) {
   });
 }
 
-export default function ClickDistribution() {
-  const { clickDistribution, loading, error } = useAnalytics();
+export default function ClickDistribution({ clickDistribution, loading, error }) {
   const { total_clicks = 0, channels = [] } = clickDistribution ?? {};
 
   const segmentData = channels.length > 0 ? buildDonutSegments(channels) : [];

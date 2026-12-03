@@ -1,8 +1,6 @@
 // src/components/analytics/FraudDetectionMonitor.jsx
 // Right panel of export+fraud row — live fraud detection table with summary chips.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
-import { useAnalyticsWebSocket } from '@/hooks/useAnalyticsWebSocket';
 import { fraudScoreBg, actionChip } from '@/utils/analyticsHelpers';
 
 function formatTimestamp(ts) {
@@ -13,9 +11,7 @@ function formatTimestamp(ts) {
   }
 }
 
-export default function FraudDetectionMonitor() {
-  const { fraudMonitor, setFraudMonitor, overview, setOverview, terminalLogs, setTerminalLogs } = useAnalytics();
-  useAnalyticsWebSocket(setOverview, setTerminalLogs, setFraudMonitor);
+export default function FraudDetectionMonitor({ fraudMonitor }) {
 
   const { blocked_today, flagged, clean, events } = fraudMonitor;
 

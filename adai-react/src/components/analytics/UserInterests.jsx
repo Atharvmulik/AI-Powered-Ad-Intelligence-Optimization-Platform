@@ -1,16 +1,14 @@
 // src/components/analytics/UserInterests.jsx
 // Row 3 (3/12 cols) — User interest category breakdown bars.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
 
 const BAR_COLORS = ['bg-primary', 'bg-secondary', 'bg-tertiary', 'bg-outline'];
 const TOP_BAR_SHADOW = 'shadow-[0_0_8px_rgba(192,193,255,0.4)]';
 
-export default function UserInterests() {
-  const { userInterests, loading, error } = useAnalytics();
+export default function UserInterests({ userInterests, loading, error }) {
 
   return (
-    <div className="col-span-12 md:col-span-6 lg:col-span-3 bg-surface-container-low border border-outline-variant rounded-xl p-6">
+    <div className="col-span-12 md:col-span-6 lg:col-span-6 bg-surface-container-low border border-outline-variant rounded-xl p-6">
       <h3 className="text-on-surface font-bold mb-6 text-title-lg">User Interests</h3>
 
       {loading && (

@@ -3,7 +3,6 @@
 
 import { useState } from 'react';
 import { roasColor, statusColor } from '@/utils/analyticsHelpers';
-import { useAnalytics } from '@/hooks/useAnalytics';
 
 function SortIcon({ sortKey, activeKey, activeDir }) {
   if (sortKey !== activeKey)
@@ -13,8 +12,7 @@ function SortIcon({ sortKey, activeKey, activeDir }) {
     : <span className="material-symbols-outlined text-[14px] text-primary">arrow_downward</span>;
 }
 
-export default function CampaignPerformanceTable() {
-  const { campaignPerformance, loading, error } = useAnalytics();
+export default function CampaignPerformanceTable({ campaignPerformance, loading, error }) {
   const campaigns = campaignPerformance?.campaigns ?? [];
   const [sortKey, setSortKey] = useState(null);
   const [sortDir, setSortDir] = useState('desc');

@@ -1,7 +1,6 @@
 // src/components/analytics/EngagementPanel.jsx
 // Bento row 2 (4/12 cols) — Engagement metrics from backend.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
 
 function formatDuration(seconds) {
   const m = Math.floor(seconds / 60);
@@ -9,8 +8,7 @@ function formatDuration(seconds) {
   return `${m}m ${s}s`;
 }
 
-export default function EngagementPanel() {
-  const { engagement, loading, error } = useAnalytics();
+export default function EngagementPanel({ engagement, loading, error }) {
 
   const {
     average_session_duration,
@@ -20,7 +18,7 @@ export default function EngagementPanel() {
   } = engagement;
 
   return (
-    <div className="col-span-12 md:col-span-6 lg:col-span-4 bg-surface-container-low border border-outline-variant rounded-xl p-6 h-full flex flex-col">
+    <div className="col-span-12 md:col-span-6 lg:col-span-7 bg-surface-container-low border border-outline-variant rounded-xl p-6 h-full flex flex-col">
       <div className="flex justify-between items-start mb-6">
         <div>
           <h3 className="text-on-surface font-bold text-title-lg">Engagement</h3>

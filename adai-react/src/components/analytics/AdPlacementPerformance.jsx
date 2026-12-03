@@ -1,10 +1,8 @@
 // src/components/analytics/AdPlacementPerformance.jsx
 // Full-width table — Ad Placement Performance powered by RL Agent.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
 
-export default function AdPlacementPerformance() {
-  const { placementPerformance, loading, error } = useAnalytics();
+export default function AdPlacementPerformance({ placementPerformance, loading, error }) {
   const placements = placementPerformance?.placements ?? [];
 
   return (

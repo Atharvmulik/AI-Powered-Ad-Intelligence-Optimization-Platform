@@ -1,7 +1,6 @@
 // src/components/analytics/DeviceSplit.jsx
 // Bento row 2 (3/12 cols) — Device split bars from backend.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
 
 const DEVICE_STYLES = {
   Mobile:  { icon: 'smartphone', color: 'text-primary',   barColor: 'bg-primary' },
@@ -11,12 +10,11 @@ const DEVICE_STYLES = {
 
 const FALLBACK_STYLE = { icon: 'devices', color: 'text-on-surface-variant', barColor: 'bg-outline' };
 
-export default function DeviceSplit() {
-  const { deviceSplit, loading, error } = useAnalytics();
+export default function DeviceSplit({ deviceSplit, loading, error }) {
   const devices = deviceSplit?.devices ?? [];
 
   return (
-    <div className="col-span-12 md:col-span-6 lg:col-span-3 bg-surface-container-low border border-outline-variant rounded-xl p-6 h-full flex flex-col">
+    <div className="col-span-12 md:col-span-6 lg:col-span-5 bg-surface-container-low border border-outline-variant rounded-xl p-6 h-full flex flex-col">
       <h3 className="text-on-surface font-bold mb-6 text-title-lg">Device Split</h3>
 
       {loading && (

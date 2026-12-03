@@ -1,6 +1,7 @@
 // src/components/analytics/ScheduleExportModal.jsx
 // Modal for scheduling weekly analytics exports via email.
-// Props: isOpen, onClose, email, onEmailChange, day, onDayChange, format, onFormatChange
+// Props: isOpen, onClose, onSaved, email, onEmailChange, day, onDayChange, format, onFormatChange
+// onSaved(schedule) runs after the schedule was stored, so the page can confirm it to the user.
 
 import { useRef, useEffect, useState } from 'react';
 import { scheduleAnalyticsExport } from '@/services/analyticsService';
@@ -8,6 +9,7 @@ import { scheduleAnalyticsExport } from '@/services/analyticsService';
 export default function ScheduleExportModal({
   isOpen,
   onClose,
+  onSaved,
   email,
   onEmailChange,
   day,
@@ -34,7 +36,8 @@ export default function ScheduleExportModal({
     setSubmitError(null);
     setSubmitting(true);
     try {
-      await scheduleAnalyticsExport({ email, day, format });
+      const saved = await scheduleAnalyticsExport({ email, day, format });
+      onSaved?.(saved);
       onClose();
     } catch {
       setSubmitError('Failed to schedule export. Please try again.');

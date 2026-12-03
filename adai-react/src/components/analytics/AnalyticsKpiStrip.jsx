@@ -1,8 +1,6 @@
 // src/components/analytics/AnalyticsKpiStrip.jsx
 // Four live KPI cards: Active Users, Events/sec, Avg Bid Latency, Fraud Rate.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
-import { useAnalyticsWebSocket } from '@/hooks/useAnalyticsWebSocket';
 
 function TrendBadge({ cur, prev, suffix = '' }) {
   const up = cur >= prev;
@@ -58,9 +56,7 @@ const KPI_CONFIG = [
   },
 ];
 
-export default function AnalyticsKpiStrip() {
-  const { overview, setOverview } = useAnalytics();
-  useAnalyticsWebSocket(setOverview);
+export default function AnalyticsKpiStrip({ overview }) {
 
   return (
     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

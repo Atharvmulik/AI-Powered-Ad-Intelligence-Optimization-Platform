@@ -5,9 +5,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import type { SystemLiveUpdate } from '@/services/systemHealthService'
 
-const WS_URL = (import.meta as any).env?.VITE_WS_URL
-  ? `${(import.meta as any).env.VITE_WS_URL}/ws/system-health/live`
-  : 'ws://localhost:8000/ws/system-health/live'
+const HEALTH_WS_PATH = '/ws/system-health/live'
+const rawWsUrl = (import.meta as any).env?.VITE_WS_URL?.trim() || 'ws://localhost:8000'
+const WS_URL = `${rawWsUrl.replace(/\/+$/, '').replace(/\/ws\/.*$/, '')}${HEALTH_WS_PATH}`
 
 const RECONNECT_DELAY_MS     = 3000
 const MAX_RECONNECT_ATTEMPTS = 10

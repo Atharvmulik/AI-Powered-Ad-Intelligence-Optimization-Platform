@@ -1,10 +1,8 @@
 // src/components/analytics/ConversionFunnel.jsx
 // Row 3 (5/12 cols) — Conversion funnel: Impressions → Clicks → Conversions → Revenue Events.
 
-import { useAnalytics } from '@/hooks/useAnalytics';
 
-export default function ConversionFunnel() {
-  const { conversionFunnel, loading, error } = useAnalytics();
+export default function ConversionFunnel({ conversionFunnel, loading, error }) {
 
   const {
     impressions,
@@ -59,7 +57,7 @@ export default function ConversionFunnel() {
   ];
 
   return (
-    <div className="col-span-12 lg:col-span-5 bg-surface-container-low border border-outline-variant rounded-xl p-6">
+    <div className="col-span-12 lg:col-span-7 bg-surface-container-low border border-outline-variant rounded-xl p-6">
       <h3 className="text-on-surface font-bold text-title-lg mb-2">Conversion Funnel</h3>
       <p className="text-xs text-on-surface-variant mb-6">User journey from impressions to revenue events</p>
 

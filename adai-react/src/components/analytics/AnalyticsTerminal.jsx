@@ -2,8 +2,6 @@
 // Live terminal log console with auto-scroll and blinking cursor.
 
 import { useRef, useEffect } from 'react';
-import { useAnalytics } from '@/hooks/useAnalytics';
-import { useAnalyticsWebSocket } from '@/hooks/useAnalyticsWebSocket';
 
 const LOG_COLORS = {
   ML:      'text-primary opacity-80',
@@ -32,10 +30,8 @@ function formatTimestamp(ts) {
   }
 }
 
-export default function AnalyticsTerminal() {
-  const { terminalLogs, setTerminalLogs, overview, setOverview } = useAnalytics();
+export default function AnalyticsTerminal({ terminalLogs }) {
   const logs = terminalLogs ?? [];
-  useAnalyticsWebSocket(setOverview, setTerminalLogs);
 
   const terminalRef = useRef(null);
 

@@ -17,29 +17,29 @@ import api from '../lib/api'
 
 export interface ServiceHealthResponse {
   service_name:   string
-  status:         string       // 'Healthy' | 'Degraded' | 'Down'
+  status:         string       // 'Healthy' | 'Degraded' | 'Down' | 'Unknown' (not measured)
   uptime:         number       // 0–100 %
   latency_ms:     number       // ms
   last_heartbeat: string       // ISO-8601 datetime string
 }
 
 export interface NFRBadgeResponse {
-  bid_engine_sla:    number    // ms  — target < 100
-  ml_sla:            number    // ms  — target < 30
-  dashboard_sla:     number    // s   — target < 3
-  bid_engine_status: string    // 'OK' | 'WARNING' | 'BREACH'
+  bid_engine_sla:    number    // ms  — P99 of one ad decision, target < 100
+  ml_sla:            number    // ms  — P99 of the CTR model call, target < 30
+  dashboard_sla:     number    // s   — P99 from decision to commit in Postgres, target < 3
+  bid_engine_status: string    // 'OK' | 'WARNING' | 'BREACH' | 'UNKNOWN' (value is 0 when unknown)
   ml_status:         string
   dashboard_status:  string
 }
 
 export interface LatencyTrendResponse {
-  region:          string      // 'EU-CENTRAL-1' | 'US-EAST-1'
-  timestamps:      string[]    // HH:MM strings, hourly buckets
+  region:          string      // region label, e.g. 'local' or 'eu-central-1'
+  timestamps:      string[]    // ISO-8601 UTC strings, hourly buckets
   latency_p99_ms:  number[]    // P99 latency per bucket
 }
 
 export interface KafkaThroughputResponse {
-  events_per_second: number
+  events_per_second: number    // events persisted per second (Kafka is not deployed yet)
   target:            number    // 10 000 in dev
   above_target:      boolean
 }
@@ -54,7 +54,14 @@ export interface AuditLogEntry {
 export interface SystemLiveUpdate {
   events_per_second: number
   active_alerts:     number
-  ml_latency:        number    // ms
+  ml_latency:        number    // ms — CTR model P99
+  cpu_percent?:        number | null   // average across cores
+  cpu_cores?:          number[]        // per-core utilisation, %
+  memory_total_gb?:    number | null
+  memory_used_gb?:     number | null
+  memory_available_gb?: number | null
+  memory_cached_gb?:   number | null   // not reported on Windows
+  metrics_available?:  boolean         // false when Prometheus could not be reached
   timestamp:         string    // ISO-8601 datetime string
 }
 
@@ -69,9 +76,9 @@ const BASE = '/system-health'
 // ---------------------------------------------------------------------------
 
 /**
- * Fetch the latest heartbeat record for every registered infrastructure
- * service (Core API, Kafka Cluster, Redis Cache, ML Inference,
- * Fraud Detection, PostgreSQL).  Results are sorted alphabetically.
+ * Fetch one card per deployed component (Core API, Event Pipeline,
+ * ML Inference, Fraud Detection, Recommendation Engine, PostgreSQL),
+ * sorted by name.  A component that could not be measured is 'Unknown'.
  *
  * Endpoint: GET /api/v1/system-health/services
  */
@@ -101,7 +108,8 @@ export const getNFRBadges = async (): Promise<NFRBadgeResponse> => {
 
 /**
  * Fetch P99 latency time-series for each deployment region over the
- * last 12 hours in hourly buckets.  Returns one entry per region.
+ * last 12 hours in hourly buckets.  Returns one entry per region (empty
+ * until Prometheus has history).  Timestamps are ISO-8601 UTC strings.
  *
  * Endpoint: GET /api/v1/system-health/latency-trend
  */
@@ -115,8 +123,9 @@ export const getLatencyTrend = async (): Promise<LatencyTrendResponse[]> => {
 // ---------------------------------------------------------------------------
 
 /**
- * Fetch the current Kafka pipeline throughput in events per second,
- * the configured dev target (10 000 events/s), and the above-target flag.
+ * Fetch the current event throughput in events per second (rows the
+ * pipeline persists), the dev target (10 000 events/s) and the above-target
+ * flag.  The route keeps its original name; Kafka is not deployed yet.
  *
  * Endpoint: GET /api/v1/system-health/kafka-throughput
  */
@@ -146,18 +155,24 @@ export const getAuditLog = async (limit = 50): Promise<AuditLogEntry[]> => {
 // 6. Derive overall system status from service cards
 // ---------------------------------------------------------------------------
 
+export type OverallStatus = 'operational' | 'degraded' | 'outage' | 'unknown'
+
 /**
- * Pure helper — derives the "All Systems Operational" / degraded /
- * outage label from the service card list returned by getServiceCards().
- * No network call; call after getServiceCards() resolves.
+ * Pure helper — derives the overall status from the cards returned by
+ * getServiceCards().  No network call.
+ *
+ * Down beats Degraded beats Unknown.  'operational' is returned only when
+ * every service was measured and is healthy; if nothing could be measured the
+ * answer is 'unknown', never a false "all systems operational".
  *
  * @param services - Array from getServiceCards()
- * @returns 'operational' | 'degraded' | 'outage'
  */
 export const deriveOverallStatus = (
   services: ServiceHealthResponse[],
-): 'operational' | 'degraded' | 'outage' => {
-  if (services.some(s => s.status === 'Down'))      return 'outage'
-  if (services.some(s => s.status === 'Degraded'))  return 'degraded'
+): OverallStatus => {
+  if (services.length === 0)                         return 'unknown'
+  if (services.some(s => s.status === 'Down'))       return 'outage'
+  if (services.some(s => s.status === 'Degraded'))   return 'degraded'
+  if (services.some(s => s.status === 'Unknown'))    return 'unknown'
   return 'operational'
 }

@@ -19,6 +19,7 @@ export default function SystemHealth() {
     overallStatus,
     loading,
     error,
+    stale,
     refreshSystemHealth,
   } = useSystemHealth()
 
@@ -50,37 +51,36 @@ export default function SystemHealth() {
 
   return (
     <div className="space-y-stack-lg">
-      {/* Header — operational status badge + NFR SLA pills */}
+      {/* Header - overall status badge + SLA pills */}
       <SystemHealthHeader
         overallStatus={overallStatus}
         nfrBadges={nfrBadges}
         connected={connected}
+        liveData={liveData}
+        stale={stale}
       />
 
-      {/* Service status cards — 6 infrastructure services */}
+      {/* Service status cards */}
       <ServiceGrid services={services} />
 
-      {/* Performance Bento — latency chart + CPU + memory */}
+      {/* Performance Bento - latency chart + CPU + memory */}
       <div className="grid grid-cols-12 gap-gutter">
         <GlobalLatencyChart latencyTrend={latencyTrend} />
 
         <div className="col-span-12 lg:col-span-5 flex flex-col gap-gutter">
-          <CpuUtilization />
-          <MemoryPressure />
+          <CpuUtilization liveData={liveData} />
+          <MemoryPressure liveData={liveData} />
         </div>
       </div>
 
-      {/* Kafka throughput counter + sparkline */}
+      {/* Event throughput counter + sparkline */}
       <KafkaThroughput
         kafkaThroughput={kafkaThroughput}
         liveData={liveData}
       />
 
       {/* Live audit terminal */}
-      <AuditLog
-        auditLog={auditLog}
-        liveData={liveData}
-      />
+      <AuditLog auditLog={auditLog} />
 
       {/* Visual Background Glow */}
       <div className="fixed top-0 left-60 w-full h-full pointer-events-none -z-10 opacity-20">

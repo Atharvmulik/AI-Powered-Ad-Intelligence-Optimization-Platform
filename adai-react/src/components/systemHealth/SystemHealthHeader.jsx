@@ -3,14 +3,14 @@
  *
  * Props
  * -----
- * overallStatus : 'operational' | 'degraded' | 'outage'
+ * overallStatus : 'operational' | 'degraded' | 'outage' | 'unknown'
  * nfrBadges     : NFRBadgeResponse | null
- * connected     : boolean  — WebSocket connection state
+ * connected     : boolean  - WebSocket connection state
+ * liveData      : SystemLiveUpdate | null
+ * stale         : boolean  - the last background refresh failed
  */
 
-// ---------------------------------------------------------------------------
-// Badge config — derives display values from overallStatus
-// ---------------------------------------------------------------------------
+import { adaptNfrBadges } from '../../utils/systemHealthAdapters'
 
 const OVERALL_STATUS_CONFIG = {
   operational: {
@@ -28,40 +28,23 @@ const OVERALL_STATUS_CONFIG = {
     dotColor:   'bg-error',
     textColor:  'text-error',
   },
+  unknown: {
+    label:      'Status Unknown',
+    dotColor:   'bg-outline-variant',
+    textColor:  'text-on-surface-variant',
+  },
 }
 
-// ---------------------------------------------------------------------------
-// SLA badge config — derives icon and value color from SLA status
-// ---------------------------------------------------------------------------
-
-const SLA_ICON = {
-  OK:      { icon: 'check_circle', valueColor: 'text-green-400' },
-  WARNING: { icon: 'warning',      valueColor: 'text-tertiary'  },
-  BREACH:  { icon: 'warning',      valueColor: 'text-error'     },
-}
-
-const SystemHealthHeader = ({ overallStatus = 'operational', nfrBadges = null, connected = false }) => {
-  const statusCfg = OVERALL_STATUS_CONFIG[overallStatus] ?? OVERALL_STATUS_CONFIG.operational
-
-  // Derive per-badge display values — fall back to last-known hardcoded
-  // values while nfrBadges is null (before first fetch resolves)
-  const bid = {
-    label:      'Bid Response < 100ms',
-    value:      nfrBadges ? `${nfrBadges.bid_engine_sla.toFixed(0)}ms` : '74ms',
-    ...(SLA_ICON[nfrBadges?.bid_engine_status ?? 'OK']),
-  }
-  const ml = {
-    label:      'ML Inference < 30ms',
-    value:      nfrBadges ? `${nfrBadges.ml_sla.toFixed(0)}ms` : '340ms',
-    ...(SLA_ICON[nfrBadges?.ml_status ?? 'BREACH']),
-  }
-  const dashboard = {
-    label:      'Dashboard Lag < 3s',
-    value:      nfrBadges ? `${nfrBadges.dashboard_sla.toFixed(1)}s` : '1.2s',
-    ...(SLA_ICON[nfrBadges?.dashboard_status ?? 'OK']),
-  }
-
-  const slaBadges = [bid, ml, dashboard]
+const SystemHealthHeader = ({
+  overallStatus = 'unknown',
+  nfrBadges = null,
+  connected = false,
+  liveData = null,
+  stale = false,
+}) => {
+  const statusCfg = OVERALL_STATUS_CONFIG[overallStatus] ?? OVERALL_STATUS_CONFIG.unknown
+  const slaBadges = adaptNfrBadges(nfrBadges)
+  const metricsDown = liveData?.metrics_available === false
 
   return (
     <>
@@ -70,10 +53,25 @@ const SystemHealthHeader = ({ overallStatus = 'operational', nfrBadges = null, c
           <p className="text-on-surface-variant font-body-md">Infrastructure performance and AI node health.</p>
         </div>
         <div className="flex items-center gap-3">
+          {metricsDown && (
+            <span className="text-[10px] font-mono text-error">
+              Prometheus unreachable
+            </span>
+          )}
+          {stale && (
+            <span className="text-[10px] font-mono text-tertiary">
+              Data may be stale
+            </span>
+          )}
           {/* WebSocket connection indicator */}
-          {!connected && (
+          {!connected ? (
             <span className="text-[10px] font-mono text-tertiary animate-pulse">
-              Reconnecting...
+              Connecting stream...
+            </span>
+          ) : (
+            <span className="text-[10px] font-mono text-green-400 flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-green-400 animate-ping"></span>
+              Live Stream Connected
             </span>
           )}
           {/* Overall status badge */}

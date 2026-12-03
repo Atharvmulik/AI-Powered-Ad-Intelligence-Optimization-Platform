@@ -14,9 +14,10 @@ Conventions:
 from __future__ import annotations
 
 import logging
-from typing import List
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db
@@ -27,17 +28,25 @@ from app.schemas.analytics import (
     CTRTrendResponse,
     CampaignPerformanceResponse,
     ClickDistributionResponse,
+    ComparisonResponse,
     ConversionFunnelResponse,
     DeviceSplitResponse,
     EngagementResponse,
+    FraudBreakdownResponse,
     FraudMonitorResponse,
+    ModelPerformanceResponse,
     PlacementPerformanceResponse,
+    RecommendationPerformanceResponse,
     ReportResponse,
     ScheduledReportResponse,
+    ScheduleExportRequest,
+    ScheduleExportResponse,
+    ShapImportanceResponse,
     TopAdAnalyticsResponse,
     UserInterestResponse,
 )
-from app.services.analytics_service import AnalyticsService
+from app.services.analytics_service import AnalyticsService, DateRange, parse_date_range
+from app.services import analytics_export_service as export_service
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +71,17 @@ async def get_analytics_service(
 # ---------------------------------------------------------------------------
 # 1. Analytics Overview
 # ---------------------------------------------------------------------------
+
+
+def get_date_range(
+    start: Optional[str] = Query(None, description="Period start, YYYY-MM-DD or ISO 8601 (UTC)"),
+    end: Optional[str] = Query(None, description="Period end (a plain date includes that whole day)"),
+) -> Optional[DateRange]:
+    """Optional ``start``/``end`` query parameters shared by the date-aware endpoints."""
+    try:
+        return parse_date_range(start, end)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.get(
@@ -132,10 +152,11 @@ async def ctr_trend(
     ),
 )
 async def click_distribution(
+    date_range: Optional[DateRange] = Depends(get_date_range),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> ClickDistributionResponse:
     try:
-        return await service.get_click_distribution()
+        return await service.get_click_distribution(date_range)
     except Exception as exc:
         logger.error("GET /click-distribution failed: %s", exc)
         raise HTTPException(
@@ -160,10 +181,11 @@ async def click_distribution(
     ),
 )
 async def engagement(
+    date_range: Optional[DateRange] = Depends(get_date_range),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> EngagementResponse:
     try:
-        return await service.get_engagement()
+        return await service.get_engagement(date_range)
     except Exception as exc:
         logger.error("GET /engagement failed: %s", exc)
         raise HTTPException(
@@ -216,10 +238,11 @@ async def device_split(
     ),
 )
 async def top_ads(
+    date_range: Optional[DateRange] = Depends(get_date_range),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> List[TopAdAnalyticsResponse]:
     try:
-        return await service.get_top_ads()
+        return await service.get_top_ads(date_range)
     except Exception as exc:
         logger.error("GET /top-ads failed: %s", exc)
         raise HTTPException(
@@ -303,10 +326,11 @@ async def interest_distribution(
     ),
 )
 async def conversion_funnel(
+    date_range: Optional[DateRange] = Depends(get_date_range),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> ConversionFunnelResponse:
     try:
-        return await service.get_conversion_funnel()
+        return await service.get_conversion_funnel(date_range)
     except Exception as exc:
         logger.error("GET /conversion-funnel failed: %s", exc)
         raise HTTPException(
@@ -390,10 +414,11 @@ async def fraud_monitor(
     ),
 )
 async def campaign_performance(
+    date_range: Optional[DateRange] = Depends(get_date_range),
     service: AnalyticsService = Depends(get_analytics_service),
 ) -> CampaignPerformanceResponse:
     try:
-        return await service.get_campaign_performance()
+        return await service.get_campaign_performance(date_range)
     except Exception as exc:
         logger.error("GET /campaign-performance failed: %s", exc)
         raise HTTPException(
@@ -485,4 +510,199 @@ async def scheduled_reports(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to fetch scheduled analytics reports.",
+        ) from exc
+
+
+@router.get(
+    "/model-performance",
+    response_model=ModelPerformanceResponse,
+    summary="Model performance",
+    description="Computed from the last 24 hours of real ML pipeline output.",
+)
+async def model_performance(
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> ModelPerformanceResponse:
+    try:
+        return await service.get_model_performance()
+    except Exception as exc:
+        logger.error("GET /model-performance failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to fetch model performance.",
+        ) from exc
+
+
+@router.get(
+    "/fraud-breakdown",
+    response_model=FraudBreakdownResponse,
+    summary="Fraud breakdown",
+    description="Computed from the last 24 hours of real ML pipeline output.",
+)
+async def fraud_breakdown(
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> FraudBreakdownResponse:
+    try:
+        return await service.get_fraud_breakdown()
+    except Exception as exc:
+        logger.error("GET /fraud-breakdown failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to fetch fraud breakdown.",
+        ) from exc
+
+
+@router.get(
+    "/recommendation-performance",
+    response_model=RecommendationPerformanceResponse,
+    summary="Recommendation performance",
+    description="Computed from the last 24 hours of real ML pipeline output.",
+)
+async def recommendation_performance(
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> RecommendationPerformanceResponse:
+    try:
+        return await service.get_recommendation_performance()
+    except Exception as exc:
+        logger.error("GET /recommendation-performance failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to fetch recommendation performance.",
+        ) from exc
+
+
+@router.get(
+    "/shap-importance",
+    response_model=ShapImportanceResponse,
+    summary="Shap importance",
+    description="Computed from the last 24 hours of real ML pipeline output.",
+)
+async def shap_importance(
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> ShapImportanceResponse:
+    try:
+        return await service.get_shap_importance()
+    except Exception as exc:
+        logger.error("GET /shap-importance failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to fetch SHAP importance.",
+        ) from exc
+
+
+def _parse_pair(start: str, end: str, which: str) -> DateRange:
+    try:
+        period = parse_date_range(start, end)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Period {which}: {exc}") from exc
+    if period is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Period {which} needs start and end.")
+    return period
+
+
+@router.get(
+    "/compare",
+    response_model=ComparisonResponse,
+    summary="Compare two periods",
+    description="Real KPIs for period A and period B, with the change from B to A.",
+)
+async def compare(
+    start_a: str = Query(..., description="Period A start"),
+    end_a: str = Query(..., description="Period A end"),
+    start_b: str = Query(..., description="Period B start"),
+    end_b: str = Query(..., description="Period B end"),
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> ComparisonResponse:
+    period_a = _parse_pair(start_a, end_a, "A")
+    period_b = _parse_pair(start_b, end_b, "B")
+    try:
+        return await service.get_comparison(period_a, period_b)
+    except Exception as exc:
+        logger.error("GET /compare failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to compare periods.",
+        ) from exc
+
+
+async def _export(
+    kind: str,
+    date_range: Optional[DateRange],
+    sections: Optional[List[str]],
+    service: AnalyticsService,
+) -> Response:
+    media_type, extension, renderer_name = EXPORT_FORMATS[kind]
+    try:
+        document = await export_service.build_export_document(service, sections, date_range)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error("GET /export/%s failed: %s", kind, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to build the {kind} export.",
+        ) from exc
+    content = await run_in_threadpool(getattr(export_service, renderer_name), document)
+    label = date_range.label().replace(" to ", "_to_") if date_range else "all_time"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="analytics_export_{label}.{extension}"'},
+    )
+
+
+EXPORT_FORMATS = {
+    "csv": ("text/csv; charset=utf-8", "csv", "render_csv"),
+    "excel": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", "render_xlsx"),
+    "pdf": ("application/pdf", "pdf", "render_pdf"),
+}
+
+
+@router.get("/export/csv", summary="Export analytics as CSV", response_class=Response)
+async def export_csv(
+    date_range: Optional[DateRange] = Depends(get_date_range),
+    sections: Optional[List[str]] = Query(None, description="Sections to include; default all"),
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> Response:
+    return await _export("csv", date_range, sections, service)
+
+
+@router.get("/export/excel", summary="Export analytics as Excel", response_class=Response)
+async def export_excel(
+    date_range: Optional[DateRange] = Depends(get_date_range),
+    sections: Optional[List[str]] = Query(None, description="Sections to include; default all"),
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> Response:
+    return await _export("excel", date_range, sections, service)
+
+
+@router.get("/export/pdf", summary="Export analytics as PDF", response_class=Response)
+async def export_pdf(
+    date_range: Optional[DateRange] = Depends(get_date_range),
+    sections: Optional[List[str]] = Query(None, description="Sections to include; default all"),
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> Response:
+    return await _export("pdf", date_range, sections, service)
+
+
+@router.post(
+    "/export/schedule",
+    response_model=ScheduleExportResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Schedule a weekly export",
+    description=(
+        "Saves a weekly export schedule (recipient, weekday, format) and when it is next due. "
+        "Sending the file needs a mail sender, which this API does not include."
+    ),
+)
+async def schedule_export(
+    payload: ScheduleExportRequest,
+    service: AnalyticsService = Depends(get_analytics_service),
+) -> ScheduleExportResponse:
+    try:
+        return await service.create_scheduled_export(str(payload.email), payload.day, payload.format)
+    except Exception as exc:
+        logger.error("POST /export/schedule failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to schedule the export.",
         ) from exc

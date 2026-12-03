@@ -57,6 +57,10 @@ class CTRPredictor:
     Call predict() per event (cheap — just numpy ops + model inference).
     """
 
+    # Features that SHAP explanations should skip (constants / identifiers that would otherwise
+    # top every explanation). Empty by default so existing callers behave exactly as before.
+    shap_exclude: frozenset = frozenset()
+
     def __init__(self, model_type: str = "xgboost"):
         """
         Args:
@@ -241,6 +245,7 @@ class CTRPredictor:
                     )
                 }
                 for i in range(len(self.feature_cols))
+                if self.feature_cols[i] not in self.shap_exclude
             ]
 
             # Return top 3 by absolute impact

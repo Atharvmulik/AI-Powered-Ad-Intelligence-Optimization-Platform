@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
+import os
+import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +16,121 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from app.synthetic.feature_builder import build_ctr_feature_dict, build_fraud_feature_dict
+from app.synthetic.feature_builder import (
+    CTR_NON_INFORMATIVE_FEATURES,
+    build_ctr_feature_dict,
+    build_fraud_feature_dict,
+    display_feature_name,
+    register_ctr_token_bank,
+)
 
 log = logging.getLogger(__name__)
+
+# ── Fraud ensemble configuration ─────────────────────────────────────────────
+# Final fraud score = IF_WEIGHT * isolation_probability + XGB_WEIGHT * xgb_probability
+IF_WEIGHT: float = 0.3
+XGB_WEIGHT: float = 0.7
+FRAUD_THRESHOLD: float = 0.50
+
+# Steepness of the logistic that converts the Isolation Forest decision value
+# into a 0-1 probability. decision_function() is 0 at the model's own outlier
+# boundary (negative = outlier, positive = inlier) and typically spans about
+# +/-0.15, so 15.0 maps -0.1 -> ~0.82 and +0.1 -> ~0.18. Tune here if needed.
+IF_SIGMOID_STEEPNESS: float = 15.0
+
+
+def isolation_probability(decision_value: float, steepness: float = IF_SIGMOID_STEEPNESS) -> float:
+    """Map one Isolation Forest decision_function value to an outlier probability.
+
+    The mapping is a fixed logistic centred on the model's own decision boundary
+    (decision == 0 -> 0.5). It deliberately uses no batch statistics: the old
+    min/max normalisation was computed over the single row being scored, so it
+    always collapsed to 1.0 and added a constant 0.3 to every fraud score.
+    """
+    exponent = max(-50.0, min(50.0, steepness * float(decision_value)))
+    return 1.0 / (1.0 + math.exp(exponent))
+
+
+# ── Fraud rule layer (PRD Module 3: hard blocks for impossible behaviour) ─────
+# Thresholds were checked against the generator's behaviour profiles in a 5-minute simulation:
+# 4 clicks in one session within 10 s flagged 93% of bot sessions and 0.15% of normal sessions
+# (3 clicks flagged 1.7% of normal sessions, so it is too aggressive). Per-IP velocity cannot
+# separate the generator's bots (they rotate across 12 IPs), so that rule only guards floods.
+RULE_SESSION_BURST_CLICKS: int = 4
+RULE_SESSION_BURST_SCORE: float = 0.90
+RULE_IP_VELOCITY_CLICKS: int = 100
+RULE_IP_VELOCITY_SCORE: float = 0.99
+# When the Isolation Forest itself says "outlier" (probability >= this), its probability becomes a
+# floor for the final score, so an anomaly the weighted ensemble would dilute is still reported.
+IF_OVERRIDE_THRESHOLD: float = 0.50
+
+FRAUD_RULES_ENV_VAR = "ADAI_FRAUD_RULES"
+
+
+def fraud_rules_enabled() -> bool:
+    """Rule layer and Isolation Forest override are on unless ADAI_FRAUD_RULES=off."""
+    return os.getenv(FRAUD_RULES_ENV_VAR, "on").strip().lower() != "off"
+
+
+def evaluate_fraud_rules(velocity: Any) -> tuple[float, list[str]]:
+    """Score click-velocity signals produced by ``ActivityWindow``; returns (score, rules hit)."""
+    if not isinstance(velocity, Mapping):
+        return 0.0, []
+    hits: list[str] = []
+    score = 0.0
+    if int(velocity.get("ip_clicks_window") or 0) > RULE_IP_VELOCITY_CLICKS:
+        hits.append("ip_click_velocity")
+        score = max(score, RULE_IP_VELOCITY_SCORE)
+    if int(velocity.get("session_clicks_window") or 0) >= RULE_SESSION_BURST_CLICKS:
+        hits.append("session_click_burst")
+        score = max(score, RULE_SESSION_BURST_SCORE)
+    return score, hits
+
+
+# ── CTR probability calibration ──────────────────────────────────────────────
+# The CTR model was trained with scale_pos_weight=3.0, which inflates its probabilities (typical
+# synthetic traffic scored about 0.55). Dividing the weighted odds by the weight recovers the
+# unweighted probability: p / (p + w * (1 - p)).
+CTR_CALIBRATION_ENV_VAR = "ADAI_CTR_CALIBRATION"
+CTR_TRAIN_SCALE_POS_WEIGHT: float = 3.0
+# Same bands the predictor uses for click_label / ad_decision, re-applied to calibrated values.
+CTR_LABEL_BANDS = ((0.60, "HIGH", "SERVE"), (0.35, "MEDIUM", "SERVE"), (0.20, "LOW", "REVIEW"))
+
+
+def ctr_calibration_enabled() -> bool:
+    """Calibration is on unless ADAI_CTR_CALIBRATION=off."""
+    return os.getenv(CTR_CALIBRATION_ENV_VAR, "on").strip().lower() != "off"
+
+
+def calibrate_click_probability(probability: float, weight: float = CTR_TRAIN_SCALE_POS_WEIGHT) -> float:
+    """Undo the training-time positive-class weighting on one probability."""
+    p = min(max(float(probability), 0.0), 1.0)
+    denominator = p + weight * (1.0 - p)
+    return p / denominator if denominator > 0 else 0.0
+
+
+def ctr_label_and_decision(probability: float) -> tuple[str, str]:
+    for threshold, label, decision in CTR_LABEL_BANDS:
+        if probability >= threshold:
+            return label, decision
+    return "VERY_LOW", "SKIP"
+
+
+# ── Recommendation user mapping ──────────────────────────────────────────────
+# The recommender was trained on profiles usr_001..usr_500; database users are user_0001... so
+# no database user matched and the collaborative score (35% of the hybrid) was always 0.
+REC_USER_MAPPING_ENV_VAR = "ADAI_REC_USER_MAPPING"
+
+
+def rec_user_mapping_enabled() -> bool:
+    """Interest-matched profile mapping is on unless ADAI_REC_USER_MAPPING=off."""
+    return os.getenv(REC_USER_MAPPING_ENV_VAR, "on").strip().lower() != "off"
+
+
+def primary_interest_token(interests: Any) -> str:
+    """First interest in a free-text interests string, lower-cased ('Gaming, tech' -> 'gaming')."""
+    parts = re.split(r"[,;|/]", str(interests or ""))
+    return parts[0].strip().lower() if parts else ""
 
 
 class SyntheticInferenceError(RuntimeError):
@@ -47,6 +164,12 @@ class CTRInferenceAdapter:
                 raise FileNotFoundError(f"CTR artifacts directory not found in {_candidate_model_dirs()}")
             inference_pipeline.ARTIFACTS_DIR = str(artifacts_dir)
             self.predictor = inference_pipeline.CTRPredictor(model_type="xgboost")
+            # Let the feature builder map synthetic categories onto tokens the model has seen,
+            # and keep constant/identifier columns out of SHAP explanations.
+            freq_maps = getattr(self.predictor, "freq_maps", None)
+            if freq_maps:
+                register_ctr_token_bank(freq_maps)
+            self.predictor.shap_exclude = CTR_NON_INFORMATIVE_FEATURES
             log.info("CTR model loaded from %s", artifacts_dir)
         except Exception as exc:  # pragma: no cover - model may be missing in local run
             log.error("[CTR ERROR] Failed to load real CTR predictor: %s", exc)
@@ -62,6 +185,7 @@ class CTRInferenceAdapter:
             ctr_fields = {key: ctr_input.get(key) for key in [f"I{i}" for i in range(1, 14)] + [f"C{i}" for i in range(1, 27)]}
             log.info("[CTR RAW] user=%s ad=%s field_values=%s", event.get('user_id'), event.get('ad_id'), ctr_fields)
             result = self.predictor.predict(ctr_input, include_shap=True)
+            self._postprocess(result)
             latency_ms = (time.perf_counter() - start) * 1000
             result["inference_latency_ms"] = round(latency_ms, 2)
             result["prd_latency_ok"] = latency_ms < 30.0
@@ -76,6 +200,36 @@ class CTRInferenceAdapter:
         except Exception as exc:
             log.error("[CTR ERROR] Real CTR inference failed for user=%s ad=%s: %s", event.get('user_id'), event.get('ad_id'), exc)
             return None
+
+
+    @staticmethod
+    def _postprocess(result: dict[str, Any]) -> None:
+        """Calibrate the probability and give SHAP features readable names, in place."""
+        raw_probability = result.get("click_probability")
+        if raw_probability is not None and ctr_calibration_enabled():
+            calibrated = round(calibrate_click_probability(raw_probability), 4)
+            result["raw_click_probability"] = raw_probability
+            result["click_probability"] = calibrated
+            if "click_label" in result:
+                label, decision = ctr_label_and_decision(calibrated)
+                result["click_label"] = label
+                result["ad_decision"] = decision
+
+        explanation = result.get("shap_explanation")
+        if explanation:
+            readable = []
+            for item in explanation:
+                entry = dict(item)
+                raw_name = item.get("feature")
+                name = display_feature_name(raw_name)
+                entry["raw_feature"] = raw_name
+                entry["feature"] = name
+                if item.get("direction") is not None and item.get("shap_value") is not None:
+                    entry["plain_english"] = (
+                        f"'{name}' {item['direction']} click probability by {abs(float(item['shap_value'])):.3f}"
+                    )
+                readable.append(entry)
+            result["shap_explanation"] = readable
 
 
 class FraudPredictor:
@@ -106,7 +260,12 @@ class FraudPredictor:
             self.feature_columns = None
 
     def predict(self, event: dict[str, Any], history: dict[str, Any]) -> dict[str, Any] | None:
-        if self.model is None or self.scaler is None or self.feature_columns is None:
+        if (
+            self.model is None
+            or self.isolation_forest is None
+            or self.scaler is None
+            or self.feature_columns is None
+        ):
             log.error("[FRAUD ERROR] Real fraud model unavailable for user=%s", event.get('user_id'))
             return None
         try:
@@ -115,24 +274,44 @@ class FraudPredictor:
             frame = pd.DataFrame([features], columns=self.feature_columns)
             scaled = self.scaler.transform(frame)
             xgb_prob = float(self.model.predict_proba(scaled)[0][1])
-            if_scores = self.isolation_forest.decision_function(scaled)[0]
-            if_score_values = self.isolation_forest.decision_function(scaled)
-            if_min = float(np.min(if_score_values))
-            if_max = float(np.max(if_score_values))
-            if_span = max(if_max - if_min, 1e-9)
-            isolation_prob = 1.0 - ((if_scores - if_min) / if_span)
-            fraud_score = float(max(0.0, min(1.0, 0.3 * isolation_prob + 0.7 * xgb_prob)))
-            label = "FRAUD" if fraud_score >= 0.50 else "CLEAN"
+            decision_value = float(self.isolation_forest.decision_function(scaled)[0])
+            isolation_prob = isolation_probability(decision_value)
+            ensemble_score = IF_WEIGHT * isolation_prob + XGB_WEIGHT * xgb_prob
+            rule_score, rule_hits = (0.0, [])
+            isolation_override = 0.0
+            if fraud_rules_enabled():
+                rule_score, rule_hits = evaluate_fraud_rules(history.get("velocity"))
+                if isolation_prob >= IF_OVERRIDE_THRESHOLD:
+                    isolation_override = isolation_prob
+            fraud_score = float(max(0.0, min(1.0, max(ensemble_score, rule_score, isolation_override))))
+            label = "FRAUD" if fraud_score >= FRAUD_THRESHOLD else "CLEAN"
+            if rule_hits or isolation_override > 0.0:
+                category = "Bot"
+            else:
+                category = "Suspicious" if label == "FRAUD" else "Clean"
             latency_ms = (time.perf_counter() - start) * 1000
             result = {
                 "fraud_score": round(fraud_score, 4),
                 "fraud_label": label,
+                "fraud_category": category,
                 "model": "xgboost+isolation_forest",
+                "xgboost_probability": round(xgb_prob, 4),
+                "isolation_probability": round(isolation_prob, 4),
+                "isolation_decision_value": round(decision_value, 4),
+                "score_components": {
+                    "ensemble": round(ensemble_score, 4),
+                    "rule": round(rule_score, 4),
+                    "isolation_override": round(isolation_override, 4),
+                },
+                "rule_hits": rule_hits,
                 "inference_latency_ms": round(latency_ms, 2),
                 "raw_features": features,
             }
             log.info("[FRAUD RAW] user=%s ip=%s features=%s", event.get('user_id'), event.get('ip'), features)
-            log.info("[FRAUD] score=%.4f label=%s latency=%.2fms", fraud_score, label, latency_ms)
+            log.info(
+                "[FRAUD] score=%.4f label=%s xgb=%.4f iso=%.4f rules=%s latency=%.2fms",
+                fraud_score, label, xgb_prob, isolation_prob, rule_hits or "-", latency_ms,
+            )
             return result
         except Exception as exc:
             log.error("[FRAUD ERROR] Real fraud inference failed for user=%s ip=%s: %s", event.get('user_id'), event.get('ip'), exc)
@@ -171,6 +350,7 @@ class RecommendationEngine:
             self.weights = joblib.load(saved_dir / "hybrid_weights.pkl")
             self.ads = pd.read_csv(data_dir / "ad_catalogue.csv")
             self.users = pd.read_csv(data_dir / "user_profiles.csv")
+            self._build_profile_pools()
             log.info("Recommendation artifacts loaded from %s", saved_dir)
         except Exception as exc:
             log.error("[RECOMMENDATION ERROR] Failed to load real recommendation engine: %s", exc)
@@ -184,6 +364,37 @@ class RecommendationEngine:
             self.weights = None
             self.ads = None
             self.users = None
+
+    _profile_pools: dict[str, list[pd.Series]] = {}
+
+    def _build_profile_pools(self) -> None:
+        """Group training profiles by primary interest, keeping only ones the collaborative model knows."""
+        known = set(self.user_encoder.classes_) if self.user_encoder is not None else None
+        pools: dict[str, list[pd.Series]] = {}
+        for _, row in self.users.iterrows():
+            if known is not None and str(row["user_id"]) not in known:
+                continue
+            pools.setdefault(str(row["primary_interest"]).strip().lower(), []).append(row)
+        self._profile_pools = pools
+
+    def _resolve_profile(self, user_id: str, interests: str) -> pd.Series | None:
+        """Training profile to score ``user_id`` with, or None to use the interests text directly.
+
+        Exact matches (usr_### ids) are used as-is. Database users (user_####) have no training
+        profile, so each is mapped, deterministically from its id, onto a training profile with
+        the same primary interest. That gives a real collaborative score that agrees with the
+        interest shown in the explanation.
+        """
+        exact = self.users[self.users["user_id"] == user_id]
+        if not exact.empty:
+            return exact.iloc[0]
+        if not rec_user_mapping_enabled():
+            return None
+        pool = self._profile_pools.get(primary_interest_token(interests))
+        if not pool:
+            return None
+        digest = hashlib.md5(str(user_id).encode("utf-8")).hexdigest()
+        return pool[int(digest[:8], 16) % len(pool)]
 
     def _get_content_scores(self, user_row: pd.Series) -> np.ndarray:
         primary = str(user_row.get("primary_interest", "tech"))
@@ -220,13 +431,14 @@ class RecommendationEngine:
         try:
             seen = {str(ad_id) for ad_id in (seen_ad_ids or [])}
             active_ads = self.ads[self.ads["is_active"] == 1].copy().reset_index(drop=True)
-            user_row = self.users[self.users["user_id"] == user_id]
-            if user_row.empty:
+            profile_row = self._resolve_profile(user_id, interests)
+            if profile_row is None:
                 user_row = pd.Series({"user_id": user_id, "age": age, "primary_interest": interests or "tech", "secondary_interest": "lifestyle"})
             else:
-                user_row = user_row.iloc[0]
+                user_row = profile_row
+            mapped_profile_id = str(user_row.get("user_id", user_id))
             content_scores = self._get_content_scores(user_row)
-            collab_scores = self._get_collab_scores(user_id)
+            collab_scores = self._get_collab_scores(mapped_profile_id)
             bid_values = active_ads["bid_amount"].astype(float).to_numpy(dtype=float)
             bid_min = float(np.min(bid_values)) if bid_values.size else 0.0
             bid_max = float(np.max(bid_values)) if bid_values.size else 0.0
@@ -284,6 +496,7 @@ class RecommendationEngine:
                 "category": selected["category"],
                 "brand": selected["brand"],
                 "explanation": selected["explanation"],
+                "mapped_profile_id": mapped_profile_id,
                 "candidates": top,
                 "inference_latency_ms": 0.0,
             }

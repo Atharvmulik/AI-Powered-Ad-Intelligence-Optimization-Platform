@@ -9,6 +9,7 @@ NORMAL_USER_PERCENTAGE = 0.80
 HIGH_INTENT_USER_PERCENTAGE = 0.15
 FRAUD_USER_PERCENTAGE = 0.05
 FRAUD_EVENT_THRESHOLD = 0.50
+FRAUD_WINDOW_SECONDS = 300.0
 
 EVENT_TYPES = (
     "session_start",
@@ -45,6 +46,7 @@ class SimulationConfig:
     high_intent_percentage: float = HIGH_INTENT_USER_PERCENTAGE
     fraud_percentage: float = FRAUD_USER_PERCENTAGE
     fraud_event_threshold: float = FRAUD_EVENT_THRESHOLD
+    fraud_window_seconds: float = FRAUD_WINDOW_SECONDS
 
     def __post_init__(self) -> None:
         if self.sessions < 1:
@@ -53,6 +55,8 @@ class SimulationConfig:
             raise ValueError("duration_seconds must be at least 1")
         if self.events_per_second <= 0:
             raise ValueError("events_per_second must be greater than zero")
+        if self.fraud_window_seconds < 0:
+            raise ValueError("fraud_window_seconds cannot be negative")
         if self.batch_size < 1 or self.max_events_in_memory < 1:
             raise ValueError("batch_size and max_events_in_memory must be positive")
         if any(value < 0 for value in (self.normal_percentage, self.high_intent_percentage, self.fraud_percentage, self.fraud_event_threshold)):

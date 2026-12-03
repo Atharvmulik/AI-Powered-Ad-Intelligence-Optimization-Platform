@@ -901,6 +901,11 @@ class ScheduledReport(Base):
         index=True,
     )
 
+    # Set when the schedule was created from the Analytics export console.
+    recipient_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    export_format: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    day_of_week: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+
 
 # ---------------------------------------------------------------------------
 # placement_agent_logs

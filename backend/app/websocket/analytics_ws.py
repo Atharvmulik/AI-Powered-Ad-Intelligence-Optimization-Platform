@@ -3,7 +3,7 @@ Analytics WebSocket Module — /ws/analytics/*
 
 Four persistent WebSocket channels:
 
-  1. /ws/analytics/live      — Live dashboard KPIs pushed every 5 seconds
+  1. /ws/analytics/live      — Full page snapshot pushed every 5 seconds
   2. /ws/analytics/ctr       — Single CTR chart data point pushed every 3 seconds
   3. /ws/analytics/fraud     — Latest fraud event pushed every 4 seconds
   4. /ws/analytics/terminal  — Latest AI terminal log pushed every 5 seconds
@@ -33,7 +33,7 @@ from typing import Dict, List, Optional, Set
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.db.session import AsyncSessionLocal
-from app.services.analytics_service import AnalyticsService
+from app.services.analytics_service import AnalyticsService, parse_date_range
 
 logger = logging.getLogger(__name__)
 
@@ -144,35 +144,43 @@ manager = ConnectionManager()
 @router.websocket("/ws/analytics/live")
 async def ws_analytics_live(websocket: WebSocket) -> None:
     """
-    Push aggregated live analytics KPIs every 5 seconds.
+    Push the full Analytics page snapshot every 5 seconds.
 
     Opens a fresh AsyncSession on each tick so that reads always reflect
     the latest committed data and sessions are never held open between ticks.
 
-    TODO (Redis): cache AnalyticsService.get_live_update() result for 2 s
+    TODO (Redis): cache AnalyticsService.get_live_snapshot() result for 2 s
                   to reduce DB pressure when many clients are connected.
 
-    Payload::
+    Payload (AnalyticsLiveSnapshot): one key per page section — ``overview``,
+    ``ctr_trend``, ``click_distribution``, ``engagement``, ``device_split``,
+    ``top_ads``, ``ai_growth``, ``user_interests``, ``conversion_funnel``,
+    ``placement_performance``, ``fraud_monitor``, ``campaign_performance``,
+    ``terminal_logs`` — each shaped like its REST response (null if that
+    section failed this tick), plus ``timestamp``.
 
-        {
-            "active_users": 14200,
-            "events_per_second": 8420.0,
-            "avg_bid_latency_ms": 24.3,
-            "fraud_rate": 1.8,
-            "current_ctr": 3.42,
-            "timestamp": "2025-08-01T10:32:10.000000"
-        }
+    Optional query parameters ``start`` and ``end`` (YYYY-MM-DD or ISO 8601) restrict the
+    historical sections to that period; an invalid range closes the connection with code 1008.
     """
     channel = "analytics-live"
+    try:
+        date_range = parse_date_range(
+            websocket.query_params.get("start"), websocket.query_params.get("end")
+        )
+    except ValueError as exc:
+        logger.warning("ws_analytics_live: rejected date range: %s", exc)
+        await websocket.close(code=1008)
+        return
     await manager.connect(channel, websocket)
     try:
         while True:
             try:
                 async with AsyncSessionLocal() as session:
                     service = AnalyticsService(db=session)
-                    update = await service.get_live_update()
+                    update = await service.get_live_snapshot(date_range)
 
-                payload = update.model_dump()
+                # mode="json": snapshot sections contain datetimes that send_json cannot encode
+                payload = update.model_dump(mode="json")
                 await manager.send_json(channel, websocket, payload)
 
                 # If the client was removed during send, exit the loop cleanly
@@ -215,8 +223,9 @@ async def ws_analytics_ctr(websocket: WebSocket) -> None:
     Payload::
 
         {
-            "time": "10:32:10",
+            "timestamp": "10:32:10",
             "ctr": 3.42,
+            "predicted_ctr": null,
             "events": 5200
         }
     """

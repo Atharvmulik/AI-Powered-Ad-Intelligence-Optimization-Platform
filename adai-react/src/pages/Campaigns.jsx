@@ -9,6 +9,7 @@ import ComplianceReports       from '@/components/campaigns/ComplianceReports'
 import FraudDetectionFeed      from '@/components/campaigns/FraudDetectionFeed'
 import FraudSummaryPanel       from '@/components/campaigns/FraudSummaryPanel'
 import CampaignShapExplainer   from '@/components/campaigns/CampaignShapExplainer'
+import ModelInsightsPanel      from '@/components/campaigns/ModelInsightsPanel'
 
 import { useCampaigns }           from '@/hooks/useCampaigns'
 
@@ -26,11 +27,24 @@ export default function Campaigns() {
     fraudSummary,
     placementAgent,
     shapInsights,
+    modelInsights,
+    refreshFast,
+    refreshSlow,
   } = useCampaigns()
 
   useEffect(() => {
     refetch()
   }, [refetch])
+
+  // Silent background refresh (no loading screen): light data every 5 s, all-time aggregates every 15 s.
+  useEffect(() => {
+    const fast = setInterval(() => { if (!document.hidden) refreshFast() }, 5000)
+    const slow = setInterval(() => { if (!document.hidden) refreshSlow() }, 15000)
+    return () => {
+      clearInterval(fast)
+      clearInterval(slow)
+    }
+  }, [refreshFast, refreshSlow])
 
   if (loading) {
     return (
@@ -76,6 +90,9 @@ export default function Campaigns() {
       {/* Section 2 — Live Performance Monitor */}
       <LivePerformanceMonitor livePerformance={livePerformance} />
 
+      {/* Section 2B — Model Intelligence (CTR / fraud / recommendation / latency) */}
+      <ModelInsightsPanel modelInsights={modelInsights} campaigns={campaigns} />
+
       {/* Section 3 — Campaign Intelligence cards */}
       <CampaignIntelligence campaigns={campaigns} />
 
@@ -92,7 +109,7 @@ export default function Campaigns() {
       </section>
 
       {/* Section 6 — SHAP ML Prediction Insights */}
-      <CampaignShapExplainer shapInsights={shapInsights} />
+      <CampaignShapExplainer shapInsights={shapInsights} onRefresh={refreshSlow} />
 
     </div>
   )

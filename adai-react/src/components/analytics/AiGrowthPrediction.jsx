@@ -68,7 +68,7 @@ export default function AiGrowthPrediction({ aiGrowthPrediction, modelPerformanc
         <>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-5">
             <Tile label="Ranking quality" value={typeof auc === 'number' ? `AUC ${auc.toFixed(2)}` : '—'} verdict={aucInfo} hint="0.5 = no better than chance" />
-            <Tile label="Predicted vs actual" value={`${pct(predicted)} vs ${pct(actual)}`} verdict={calibrationInfo} hint="click rate, last 24h" />
+            <Tile label="Predicted vs actual" value={<>{pct(predicted)} <span className="text-sm font-medium text-on-surface-variant whitespace-nowrap">vs {pct(actual)}</span></>} verdict={calibrationInfo} hint="click rate, last 24h" />
             <Tile
               label="Fraud-flagged"
               value={typeof flaggedRate === 'number' ? `${flaggedRate.toFixed(1)}%` : '—'}
@@ -84,7 +84,7 @@ export default function AiGrowthPrediction({ aiGrowthPrediction, modelPerformanc
             </div>
             <AiOutlookChart days={growth?.daily_ctr ?? []} projected={growth?.projected_ctr ?? null} showProjection={trusted} />
             <p className="text-sm text-on-surface mt-1">
-              {forecastSentence({ confidence, projected: growth?.projected_ctr, growth: growth?.growth_forecast, rSquared: growth?.confidence })}
+              {forecastSentence({ confidence, projected: growth?.projected_ctr, growth: growth?.growth_forecast, rSquared: growth?.confidence, days: (growth?.daily_ctr ?? []).length })}
             </p>
           </div>
 

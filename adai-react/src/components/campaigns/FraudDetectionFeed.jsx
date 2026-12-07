@@ -16,8 +16,10 @@ function getFraudScoreLabel(score) {
 
 function getCategoryClasses(category) {
   switch ((category ?? '').toLowerCase()) {
-    case 'bot traffic':        return 'bg-red-500/20 text-red-500'
+    case 'bot traffic':
+    case 'bot farm':           return 'bg-red-500/20 text-red-500'
     case 'click farm':         return 'bg-amber-500/20 text-amber-500'
+    case 'fake traffic':
     case 'suspicious human':   return 'bg-yellow-500/20 text-yellow-500'
     default:                   return 'bg-green-500/20 text-green-500'
   }
@@ -26,7 +28,9 @@ function getCategoryClasses(category) {
 function getStatusClasses(status) {
   switch ((status ?? '').toLowerCase()) {
     case 'blocked': return 'bg-red-500/20 text-red-500'
-    case 'flagged': return 'bg-amber-500/20 text-amber-500'
+    case 'flagged':
+    case 'pending':
+    case 'investigating': return 'bg-amber-500/20 text-amber-500'
     default:        return 'bg-green-500/20 text-green-500'
   }
 }
@@ -49,7 +53,7 @@ export default function FraudDetectionFeed({ fraudFeed }) {
   }, [events])
 
   return (
-    <div className="lg:col-span-2 bg-[#050507] border border-outline-variant rounded-xl overflow-hidden">
+    <div className="lg:col-span-2 bg-[#050507] border border-outline-variant rounded-xl overflow-hidden flex flex-col">
       {/* Header */}
       <div className="p-4 border-b border-outline-variant/30 flex justify-between items-center">
         <div className="flex items-center gap-3">
@@ -62,12 +66,13 @@ export default function FraudDetectionFeed({ fraudFeed }) {
           </span>
         </div>
         <span className="text-[10px] font-mono text-on-surface-variant">
-          Real-time • Isolation Forest v3.2
+          Real-time • Isolation Forest + XGBoost ensemble
         </span>
       </div>
 
       {/* Feed */}
-      <div ref={feedRef} className="h-[400px] overflow-y-auto space-y-2 p-4">
+      <div className="relative flex-1 min-h-[400px]">
+      <div ref={feedRef} className="absolute inset-0 overflow-y-auto space-y-2 p-4">
         {events.length === 0 ? (
           <p className="text-on-surface-variant font-body-md text-center mt-8">No fraud events detected.</p>
         ) : (
@@ -101,7 +106,7 @@ export default function FraudDetectionFeed({ fraudFeed }) {
               <div className="mb-2">
                 <div className="flex justify-between text-xs mb-1">
                   <span className="text-on-surface-variant">Fraud Score</span>
-                  <span className="font-mono text-on-surface">{event.fraud_score}</span>
+                  <span className="font-mono text-on-surface">{Number(event.fraud_score).toFixed(2)}</span>
                 </div>
                 <div className="w-full bg-surface-dim h-1.5 rounded-full overflow-hidden">
                   <div
@@ -125,6 +130,7 @@ export default function FraudDetectionFeed({ fraudFeed }) {
             </div>
           ))
         )}
+      </div>
       </div>
     </div>
   )

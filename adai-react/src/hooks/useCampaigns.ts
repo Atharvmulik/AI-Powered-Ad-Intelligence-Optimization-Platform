@@ -1,8 +1,20 @@
 // src/hooks/useCampaigns.ts
 
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useRef } from 'react'
 import { campaignsService } from '@/services/campaignsService'
-import type { CampaignsState, LivePerformance, CampaignIntelligenceItem, TopAd, Report, ScheduledReport, FraudFeed, FraudSummary, PlacementAgentLog, ShapInsight } from '@/types/campaigns'
+import type {
+  CampaignsState,
+  LivePerformance,
+  CampaignIntelligenceItem,
+  TopAd,
+  Report,
+  ScheduledReport,
+  FraudFeed,
+  FraudSummary,
+  PlacementAgentLog,
+  ShapInsight,
+  CampaignModelInsights,
+} from '@/types/campaigns'
 
 const initialState: CampaignsState = {
   loading: false,
@@ -16,10 +28,13 @@ const initialState: CampaignsState = {
   fraudSummary: null,
   placementAgent: [],
   shapInsights: [],
+  modelInsights: null,
 }
 
 export function useCampaigns() {
   const [state, setState] = useState<CampaignsState>(initialState)
+  const fastInFlight = useRef(false)
+  const slowInFlight = useRef(false)
 
   const fetchAll = useCallback(async () => {
     setState(prev => ({ ...prev, loading: true, error: null }))
@@ -34,6 +49,7 @@ export function useCampaigns() {
         fraudSummaryResult,
         placementAgentResult,
         shapInsightsResult,
+        modelInsightsResult,
       ] = await Promise.allSettled([
         campaignsService.getLivePerformance(),
         campaignsService.getCampaignIntelligence(),
@@ -44,6 +60,7 @@ export function useCampaigns() {
         campaignsService.getFraudSummary(),
         campaignsService.getPlacementAgentLogs(),
         campaignsService.getShapInsights(),
+        campaignsService.getModelInsights(),
       ] as const)
 
       const errors: string[] = []
@@ -75,6 +92,9 @@ export function useCampaigns() {
       const shapInsights: ShapInsight[] = shapInsightsResult.status === 'fulfilled' ? shapInsightsResult.value : []
       if (shapInsightsResult.status === 'rejected') errors.push(shapInsightsResult.reason?.message || 'shapInsights')
 
+      // Optional panel: a failure here must not replace the whole page with an error.
+      const modelInsights: CampaignModelInsights | null = modelInsightsResult.status === 'fulfilled' ? modelInsightsResult.value : null
+
       setState({
         loading: false,
         error: errors.length ? `Some data failed to load: ${errors.join('; ')}` : null,
@@ -87,6 +107,7 @@ export function useCampaigns() {
         fraudSummary,
         placementAgent,
         shapInsights,
+        modelInsights,
       })
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to load campaign data'
@@ -94,5 +115,52 @@ export function useCampaigns() {
     }
   }, [])
 
-  return { ...state, refetch: fetchAll }
+  /**
+   * Silent refresh (no loading flag, no error banner, keeps previous data on failure).
+   * Fast tier — light queries over the last minutes: fraud feed, fraud summary, model insights.
+   */
+  const refreshFast = useCallback(async () => {
+    if (fastInFlight.current) return
+    fastInFlight.current = true
+    try {
+      const [feed, summary, insights] = await Promise.allSettled([
+        campaignsService.getFraudFeed(),
+        campaignsService.getFraudSummary(),
+        campaignsService.getModelInsights(),
+      ] as const)
+      setState(prev => ({
+        ...prev,
+        fraudFeed: feed.status === 'fulfilled' ? feed.value : prev.fraudFeed,
+        fraudSummary: summary.status === 'fulfilled' ? summary.value : prev.fraudSummary,
+        modelInsights: insights.status === 'fulfilled' ? insights.value : prev.modelInsights,
+      }))
+    } finally {
+      fastInFlight.current = false
+    }
+  }, [])
+
+  /**
+   * Silent refresh — slow tier: all-time aggregates (campaign cards, top ads, SHAP).
+   */
+  const refreshSlow = useCallback(async () => {
+    if (slowInFlight.current) return
+    slowInFlight.current = true
+    try {
+      const [campaigns, topAds, shap] = await Promise.allSettled([
+        campaignsService.getCampaignIntelligence(),
+        campaignsService.getTopAds(),
+        campaignsService.getShapInsights(),
+      ] as const)
+      setState(prev => ({
+        ...prev,
+        campaigns: campaigns.status === 'fulfilled' ? campaigns.value : prev.campaigns,
+        topAds: topAds.status === 'fulfilled' ? topAds.value : prev.topAds,
+        shapInsights: shap.status === 'fulfilled' ? shap.value : prev.shapInsights,
+      }))
+    } finally {
+      slowInFlight.current = false
+    }
+  }, [])
+
+  return { ...state, refetch: fetchAll, refreshFast, refreshSlow }
 }

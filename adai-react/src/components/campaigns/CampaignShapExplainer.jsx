@@ -18,14 +18,14 @@ function ShapBar({ barWidth, positive }) {
   )
 }
 
-function ShapCard({ campaignName, predictedCtr, aucScore, features }) {
+function ShapCard({ campaignName, predictedCtr, aucScore, features, source, onRefresh }) {
   return (
     <div className="bg-surface-container-low border border-outline-variant rounded-xl p-5">
       <div className="flex justify-between items-start mb-3">
         <div>
           <h3 className="font-title-lg text-title-lg">{campaignName} — Click Prediction</h3>
           <p className="text-xs text-on-surface-variant mt-1">
-            Model: XGBoost v2.1 | AUC-ROC: {aucScore?.toFixed(2) ?? '—'}
+            Model: XGBoost | {source === 'live' ? 'Live SHAP, 24h mean per feature' : 'Seeded demo values'}
           </p>
         </div>
         <span className="material-symbols-outlined text-on-surface-variant">analytics</span>
@@ -56,12 +56,12 @@ function ShapCard({ campaignName, predictedCtr, aucScore, features }) {
           </p>
         </div>
         <div className="text-right">
-          <p className="text-[10px] text-on-surface-variant">AUC-ROC</p>
+          <p className="text-[10px] text-on-surface-variant">AUC-ROC (offline)</p>
           <p className="text-xs font-mono text-on-surface-variant">
             {Number.isFinite(aucScore) ? aucScore.toFixed(2) : '—'}
           </p>
         </div>
-        <button className="text-xs text-primary hover:underline">Recompute</button>
+        <button type="button" onClick={onRefresh} disabled={!onRefresh} className="text-xs text-primary hover:underline disabled:opacity-40 disabled:no-underline">Refresh</button>
       </div>
 
       <p className="text-[10px] text-on-surface-variant mt-3">
@@ -71,7 +71,7 @@ function ShapCard({ campaignName, predictedCtr, aucScore, features }) {
   )
 }
 
-export default function CampaignShapExplainer({ shapInsights = [] }) {
+export default function CampaignShapExplainer({ shapInsights = [], onRefresh }) {
   // Group by campaign_id
   const grouped = shapInsights.reduce((acc, insight) => {
     const key = insight.campaign_id
@@ -81,6 +81,7 @@ export default function CampaignShapExplainer({ shapInsights = [] }) {
         campaignName: insight.campaign_name,
         predictedCtr: insight.predicted_ctr,
         aucScore: insight.auc_score,
+        source: insight.source,
         features: [],
       }
     }
@@ -112,6 +113,8 @@ export default function CampaignShapExplainer({ shapInsights = [] }) {
               campaignName={card.campaignName}
               predictedCtr={card.predictedCtr}
               aucScore={card.aucScore}
+              source={card.source}
+              onRefresh={onRefresh}
               features={card.features}
             />
           ))}

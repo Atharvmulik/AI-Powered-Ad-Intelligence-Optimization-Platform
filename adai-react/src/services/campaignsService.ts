@@ -11,7 +11,52 @@ import type {
   FraudSummary,
   PlacementAgentLog,
   ShapInsight,
+  CampaignModelInsights,
 } from '@/types/campaigns'
+
+// ---------------------------------------------------------------------------
+// Adapters — accept both the current backend shape and the older flat shape
+// so the components never see a mismatch.
+// ---------------------------------------------------------------------------
+
+type Raw = Record<string, unknown>
+
+function adaptCampaigns(data: unknown): CampaignIntelligenceItem[] {
+  const list: Raw[] = Array.isArray(data)
+    ? (data as Raw[])
+    : Array.isArray((data as Raw | null)?.campaigns)
+      ? ((data as Raw).campaigns as Raw[])
+      : []
+  return list.map((c) => ({
+    ...(c as unknown as CampaignIntelligenceItem),
+    campaign_name: String(c.campaign_name ?? c.name ?? `Campaign ${c.campaign_id}`),
+    campaign_type: String(c.campaign_type ?? c.bid_strategy ?? ''),
+  }))
+}
+
+function adaptShap(data: unknown): ShapInsight[] {
+  const list: Raw[] = Array.isArray(data) ? (data as Raw[]) : []
+  const out: ShapInsight[] = []
+  for (const item of list) {
+    if (Array.isArray(item.features)) {
+      // grouped shape: { campaign_id, campaign_name, predicted_ctr, auc_score, features: [{feature, shap_value}] }
+      for (const f of item.features as Raw[]) {
+        out.push({
+          campaign_id: Number(item.campaign_id),
+          campaign_name: String(item.campaign_name ?? ''),
+          feature_name: String(f.feature ?? f.feature_name ?? ''),
+          shap_value: Number(f.shap_value ?? 0),
+          predicted_ctr: Number(item.predicted_ctr ?? 0),
+          auc_score: typeof item.auc_score === 'number' ? item.auc_score : null,
+          source: typeof item.source === 'string' ? item.source : undefined,
+        })
+      }
+    } else {
+      out.push(item as unknown as ShapInsight) // already flat
+    }
+  }
+  return out
+}
 
 export const campaignsService = {
   async getLivePerformance(): Promise<LivePerformance> {
@@ -20,13 +65,13 @@ export const campaignsService = {
   },
 
   async getCampaignIntelligence(): Promise<CampaignIntelligenceItem[]> {
-    const res = await api.get<CampaignIntelligenceItem[]>('/campaigns/intelligence')
-    return res.data
+    const res = await api.get('/campaigns/intelligence')
+    return adaptCampaigns(res.data)
   },
 
   async getTopAds(): Promise<TopAd[]> {
     const res = await api.get<TopAd[]>('/campaigns/top-ads')
-    return res.data
+    return Array.isArray(res.data) ? res.data : []
   },
 
   async getReports(): Promise<Report[]> {
@@ -55,7 +100,12 @@ export const campaignsService = {
   },
 
   async getShapInsights(): Promise<ShapInsight[]> {
-    const res = await api.get<ShapInsight[]>('/campaigns/shap-insights')
+    const res = await api.get('/campaigns/shap-insights')
+    return adaptShap(res.data)
+  },
+
+  async getModelInsights(): Promise<CampaignModelInsights> {
+    const res = await api.get<CampaignModelInsights>('/campaigns/model-insights')
     return res.data
   },
 }

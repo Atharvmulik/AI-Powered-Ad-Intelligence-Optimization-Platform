@@ -2,7 +2,9 @@
 
 const LOG_BORDER_COLORS = ['border-primary', 'border-tertiary', 'border-info']
 
-function formatPeriodLabel(period) {
+function formatPeriodLabel(summary) {
+  if (summary?.window_hours) return `Fraud Summary — Last ${summary.window_hours}h`
+  const period = summary?.period
   switch (period) {
     case 'today':        return 'Fraud Summary — Today'
     case 'last_7_days':  return 'Fraud Summary — Last 7 Days'
@@ -19,6 +21,8 @@ function formatNextRun(createdAt, idx) {
 
 export default function FraudSummaryPanel({ fraudSummary, placementAgent }) {
   const summary = fraudSummary
+  // Precision / recall come from the offline evaluation file; never show a made-up number.
+  const metricsAvailable = summary?.metrics_source !== 'unavailable'
   const logs = (placementAgent ?? []).slice(0, 3)
 
   return (
@@ -26,7 +30,7 @@ export default function FraudSummaryPanel({ fraudSummary, placementAgent }) {
       {/* ── Fraud Summary ── */}
       <div className="bg-surface-container-low border border-outline-variant rounded-xl p-5">
         <h4 className="font-title-md text-title-md mb-4">
-          {summary ? formatPeriodLabel(summary.period) : 'Fraud Summary'}
+          {summary ? formatPeriodLabel(summary) : 'Fraud Summary'}
         </h4>
 
         {!summary ? (
@@ -40,20 +44,29 @@ export default function FraudSummaryPanel({ fraudSummary, placementAgent }) {
               </div>
               <div className="p-3 bg-surface-container rounded-lg">
                 <p className="text-[10px] font-label-md text-on-surface-variant uppercase">Precision</p>
-                <p className="text-xl font-bold text-green-500">{summary.precision}%</p>
+                <p className="text-xl font-bold text-green-500">{metricsAvailable ? `${summary.precision}%` : '—'}</p>
+                {!metricsAvailable && (
+                  <p className="text-[9px] text-on-surface-variant mt-0.5">Run offline evaluation</p>
+                )}
               </div>
               <div className="p-3 bg-surface-container rounded-lg">
                 <p className="text-[10px] font-label-md text-on-surface-variant uppercase">Recall</p>
-                <p className="text-xl font-bold text-info">{summary.recall}%</p>
+                <p className="text-xl font-bold text-info">{metricsAvailable ? `${summary.recall}%` : '—'}</p>
+                {!metricsAvailable && (
+                  <p className="text-[9px] text-on-surface-variant mt-0.5">Run offline evaluation</p>
+                )}
               </div>
               <div className="p-3 bg-surface-container rounded-lg">
-                <p className="text-[10px] font-label-md text-on-surface-variant uppercase">Budget Saved</p>
+                <p className="text-[10px] font-label-md text-on-surface-variant uppercase">Budget Saved (est.)</p>
                 <p className="text-xl font-bold text-primary">${summary.budget_saved.toLocaleString()}</p>
+                <p className="text-[9px] text-on-surface-variant mt-0.5">Blocked clicks × $0.50 assumed CPC</p>
               </div>
             </div>
 
             <div className="space-y-2">
-              <p className="text-xs font-label-md text-on-surface-variant">Traffic Breakdown</p>
+              <p className="text-xs font-label-md text-on-surface-variant">
+                Traffic Breakdown{summary.scored_events ? ` · ${summary.scored_events.toLocaleString()} scored events` : ''}
+              </p>
               <div className="flex h-6 rounded-lg overflow-hidden">
                 <div
                   className="bg-green-500 flex items-center justify-center text-[10px] font-bold text-white"
@@ -84,7 +97,7 @@ export default function FraudSummaryPanel({ fraudSummary, placementAgent }) {
         <div className="flex justify-between items-start">
           <h4 className="font-title-md text-title-md">Smart Placement Agent</h4>
           <span className="px-2 py-0.5 text-[10px] font-bold rounded bg-tertiary/10 text-tertiary uppercase tracking-wider">
-            PPO
+            PPO · SIMULATED
           </span>
         </div>
         <p className="font-body-sm text-on-surface-variant text-xs">

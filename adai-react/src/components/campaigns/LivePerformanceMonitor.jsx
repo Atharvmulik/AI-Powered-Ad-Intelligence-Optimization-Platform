@@ -8,8 +8,29 @@ import {
 import CampaignChartTooltip from './CampaignChartTooltip'
 import { useCampaignsWebSocket } from '@/hooks/useCampaignsWebSocket'
 
-function getSparkline() {
-  return Array(5).fill(0).map(() => Math.floor(Math.random() * 30) + 10)
+const TIME_FORMAT = { hour: '2-digit', minute: '2-digit', second: '2-digit' }
+const HISTORY_LENGTH = 12
+const LATENCY_TARGET_MS = 100
+
+// The backend labels chart buckets "HH:MM:SS" in UTC; show them in the viewer's local time.
+function utcClockToLocal(clock) {
+  const parts = String(clock ?? '').split(':').map(Number)
+  if (parts.length < 2 || parts.some((n) => !Number.isFinite(n))) return String(clock ?? '')
+  const d = new Date()
+  d.setUTCHours(parts[0], parts[1], parts[2] ?? 0, 0)
+  if (d.getTime() > Date.now() + 3600 * 1000) d.setUTCDate(d.getUTCDate() - 1) // bucket from before UTC midnight
+  return d.toLocaleTimeString('en-US', TIME_FORMAT)
+}
+
+// Last 5 real values of a counter, scaled to bar heights (10-100%).
+function toSparkline(values) {
+  const last = values.slice(-5)
+  if (last.length === 0) return [10, 10, 10, 10, 10]
+  const padded = [...Array(5 - last.length).fill(last[0]), ...last]
+  const min = Math.min(...padded)
+  const max = Math.max(...padded)
+  if (max === min) return padded.map(() => 50)
+  return padded.map((v) => 10 + ((v - min) / (max - min)) * 90)
 }
 
 function SparkBar({ sparkline, colorClass }) {
@@ -46,83 +67,92 @@ export default function LivePerformanceMonitor({ livePerformance }) {
     activeUsers: 0,
     fraudBlockedToday: 0,
     avgLatency: 0,
+    p95Latency: null,
   })
-  const [sparklines, setSparklines] = useState({
-    events: getSparkline(),
-    users: getSparkline(),
-    fraud: getSparkline(),
-    latency: getSparkline(),
-  })
+  const [history, setHistory] = useState({ events: [], users: [], fraud: [], latency: [] })
   const initializedRef = useRef(false)
 
-  // Seed chart from REST response
+  // Seed chart + counters from the REST response (once)
   useEffect(() => {
     if (!livePerformance || initializedRef.current) return
     initializedRef.current = true
 
-    const timestamps = Array.isArray(livePerformance.timestamps) ? livePerformance.timestamps : []
-    const ctrHistory = Array.isArray(livePerformance.ctr_history) ? livePerformance.ctr_history : []
-    const fraudHistory = Array.isArray(livePerformance.fraud_rate_history) ? livePerformance.fraud_rate_history : []
-
-    const points = timestamps.map((ts, i) => ({
-      time: new Date(ts).toLocaleTimeString('en-US', {
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      }),
-      ctr: ctrHistory[i] ?? 0,
-      fraudRate: fraudHistory[i] ?? 0,
-      events: livePerformance.events_per_second ?? 0,
-    }))
+    let points = []
+    if (Array.isArray(livePerformance.chart_data)) {
+      points = livePerformance.chart_data.map((d) => ({
+        time: utcClockToLocal(d.time),
+        ctr: d.ctr ?? null,
+        predictedCtr: d.predicted_ctr ?? null,
+        fraudRate: d.fraud_rate ?? null,
+        events: d.events ?? 0,
+      }))
+    } else if (Array.isArray(livePerformance.timestamps)) {
+      // legacy arrays
+      const ctrHistory = livePerformance.ctr_history ?? []
+      const fraudHistory = livePerformance.fraud_rate_history ?? []
+      points = livePerformance.timestamps.map((ts, i) => ({
+        time: new Date(ts).toLocaleTimeString('en-US', TIME_FORMAT),
+        ctr: ctrHistory[i] ?? null,
+        predictedCtr: null,
+        fraudRate: fraudHistory[i] ?? null,
+        events: livePerformance.events_per_second ?? 0,
+      }))
+    }
 
     setCtrData(points)
-    setLiveCounters({
-      eventsPerSec: livePerformance.events_per_second,
-      activeUsers: livePerformance.active_users,
-      fraudBlockedToday: livePerformance.fraud_blocked_today,
-      avgLatency: livePerformance.avg_latency_ms,
-    })
+    setLiveCounters((prev) => ({
+      ...prev,
+      eventsPerSec: livePerformance.events_per_second ?? 0,
+      activeUsers: livePerformance.active_users ?? 0,
+      fraudBlockedToday: livePerformance.fraud_blocked_today ?? 0,
+      avgLatency: livePerformance.avg_latency_ms ?? 0,
+    }))
   }, [livePerformance])
 
-  // WebSocket updates for live counters
+  // WebSocket updates: counters + a real CTR / predicted CTR / fraud-rate point
   const handleWsMessage = useCallback((payload) => {
     setLiveCounters({
       eventsPerSec: payload.events_per_second,
       activeUsers: payload.active_users,
       fraudBlockedToday: payload.fraud_blocked_today,
       avgLatency: payload.avg_latency_ms,
+      p95Latency: payload.p95_latency_ms ?? null,
     })
 
     const newPoint = {
-      time: new Date(payload.timestamp).toLocaleTimeString('en-US', {
-        hour: '2-digit', minute: '2-digit', second: '2-digit',
-      }),
-      // WebSocket payload does not include ctr or fraudRate — avoid injecting
-      // zero/fake values into the chart. Use null so Recharts will skip drawing.
-      ctr: null,
-      fraudRate: null,
+      time: new Date(payload.timestamp).toLocaleTimeString('en-US', TIME_FORMAT),
+      // Older backends do not send these; null makes Recharts skip the point
+      ctr: Number.isFinite(payload.ctr) ? payload.ctr : null,
+      predictedCtr: Number.isFinite(payload.predicted_ctr) ? payload.predicted_ctr : null,
+      fraudRate: Number.isFinite(payload.fraud_rate) ? payload.fraud_rate : null,
       events: payload.events_per_second,
     }
 
-    setCtrData(prev => {
-      const next = [...prev.slice(-19), newPoint]
-      return next
-    })
+    setCtrData((prev) => [...prev.slice(-19), newPoint])
 
-    setSparklines({
-      events: getSparkline(),
-      users: getSparkline(),
-      fraud: getSparkline(),
-      latency: getSparkline(),
-    })
+    setHistory((prev) => ({
+      events: [...prev.events, payload.events_per_second].slice(-HISTORY_LENGTH),
+      users: [...prev.users, payload.active_users].slice(-HISTORY_LENGTH),
+      fraud: [...prev.fraud, payload.fraud_blocked_today].slice(-HISTORY_LENGTH),
+      latency: [...prev.latency, payload.avg_latency_ms].slice(-HISTORY_LENGTH),
+    }))
   }, [])
 
   useCampaignsWebSocket({ onMessage: handleWsMessage })
+
+  const p95 = liveCounters.p95Latency
+  const latencySubtext = Number.isFinite(p95)
+    ? `p95 ${Math.round(p95)}ms · target < ${LATENCY_TARGET_MS}ms`
+    : `Mean inference latency · target < ${LATENCY_TARGET_MS}ms`
 
   return (
     <section>
       <div className="flex justify-between items-end mb-6">
         <div>
           <h2 className="font-headline-lg text-headline-lg text-on-surface">Live Performance Monitor</h2>
-          <p className="font-body-md text-on-surface-variant">Real-time metrics streamed via Apache Kafka</p>
+          <p className="font-body-md text-on-surface-variant">
+            Real-time metrics from the ML pipeline (refreshed every few seconds)
+          </p>
         </div>
       </div>
 
@@ -133,7 +163,7 @@ export default function LivePerformanceMonitor({ livePerformance }) {
             <div>
               <h3 className="font-title-lg text-title-lg">Click-Through Rate vs Fraud Rate — Live</h3>
               <p className="text-xs text-on-surface-variant mt-1">
-                CTR Model: XGBoost v2.1 | Fraud Detection: Isolation Forest
+                CTR model: XGBoost | Fraud: Isolation Forest + XGBoost ensemble
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -148,8 +178,9 @@ export default function LivePerformanceMonitor({ livePerformance }) {
               <YAxis stroke="#6b7280" fontSize={10} tickLine={false} unit="%" />
               <Tooltip content={<CampaignChartTooltip />} />
               <Legend />
-              <Line type="monotone" dataKey="ctr" stroke="#6366f1" strokeWidth={2} dot={false} name="CTR" unit="%" />
-              <Line type="monotone" dataKey="fraudRate" stroke="#ef4444" strokeWidth={2} dot={false} name="Fraud Rate" unit="%" />
+              <Line type="monotone" dataKey="ctr" stroke="#6366f1" strokeWidth={2} dot={false} name="Observed CTR" unit="%" connectNulls />
+              <Line type="monotone" dataKey="predictedCtr" stroke="#22c55e" strokeWidth={2} strokeDasharray="5 4" dot={false} name="Predicted CTR" unit="%" connectNulls />
+              <Line type="monotone" dataKey="fraudRate" stroke="#ef4444" strokeWidth={2} dot={false} name="Fraud Rate" unit="%" connectNulls />
             </LineChart>
           </ResponsiveContainer>
         </div>
@@ -158,38 +189,38 @@ export default function LivePerformanceMonitor({ livePerformance }) {
         <div className="bg-surface-container-low border border-outline-variant rounded-xl p-6 space-y-3">
           <LiveCounterCard
             label="Events / Second"
-            value={Math.round(liveCounters.eventsPerSec).toLocaleString()}
-            subtext="Kafka stream: ad_impressions topic"
+            value={Number(liveCounters.eventsPerSec ?? 0).toFixed(1)}
+            subtext="Click events, last minute"
             borderColor="border-primary"
             textColor="text-primary"
-            sparkline={sparklines.events}
+            sparkline={toSparkline(history.events)}
             sparkColorClass="bg-primary/60"
           />
           <LiveCounterCard
             label="Active Users"
             value={Math.round(liveCounters.activeUsers).toLocaleString()}
-            subtext="Real-time user sessions"
+            subtext="Distinct users, last 15 minutes"
             borderColor="border-info"
             textColor="text-info"
-            sparkline={sparklines.users}
+            sparkline={toSparkline(history.users)}
             sparkColorClass="bg-info/60"
           />
           <LiveCounterCard
-            label="Fraud Blocked Today"
+            label="Fraud Blocked (24h)"
             value={Math.round(liveCounters.fraudBlockedToday).toLocaleString()}
-            subtext="Invalid clicks prevented"
+            subtext="Events scored >= 0.8, last 24 hours"
             borderColor="border-error"
             textColor="text-error"
-            sparkline={sparklines.fraud}
+            sparkline={toSparkline(history.fraud)}
             sparkColorClass="bg-error/60"
           />
           <LiveCounterCard
             label="Inference Latency"
             value={`${Math.round(liveCounters.avgLatency)}ms`}
-            subtext="XGBoost + Isolation Forest inference"
+            subtext={latencySubtext}
             borderColor="border-tertiary"
             textColor="text-tertiary"
-            sparkline={sparklines.latency}
+            sparkline={toSparkline(history.latency)}
             sparkColorClass="bg-tertiary/60"
           />
         </div>

@@ -6,6 +6,7 @@ const isNumber = (value) => typeof value === 'number' && Number.isFinite(value)
 /** AUC verdict. 0.5 means the model ranks events no better than chance. */
 export function aucVerdict(auc) {
   if (!isNumber(auc)) return { label: 'n/a', tone: 'neutral' }
+  if (auc < 0.5) return { label: 'Worse than chance', tone: 'bad' }
   if (auc < 0.55) return { label: 'Poor', tone: 'bad' }
   if (auc < 0.7) return { label: 'Fair', tone: 'warn' }
   return { label: 'Good', tone: 'good' }
@@ -28,7 +29,10 @@ export function fraudVerdict(flaggedRate) {
 export const CONFIDENCE_TONE = { Low: 'warn', Medium: 'info', High: 'good' }
 
 /** One sentence about tomorrow; a number is only shown when confidence is Medium or High. */
-export function forecastSentence({ confidence, projected, growth, rSquared }) {
+export function forecastSentence({ confidence, projected, growth, rSquared, days }) {
+  if (isNumber(days) && days < 3) {
+    return `Not enough history to forecast yet: ${days} day${days === 1 ? '' : 's'} of data in the last 7 (needs at least 3).`
+  }
   const trusted = (confidence === 'Medium' || confidence === 'High') && isNumber(projected)
   if (!trusted) {
     const explained = isNumber(rSquared) ? ` (the trend explains ${Math.round(rSquared)}% of the day-to-day changes)` : ''

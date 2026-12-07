@@ -7,10 +7,11 @@ Designed for direct use as FastAPI response_model targets.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Annotated
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import AfterValidator, BaseModel, Field, ConfigDict
 
 
 # ---------------------------------------------------------------------------
@@ -18,15 +19,25 @@ from pydantic import BaseModel, Field, ConfigDict
 # ---------------------------------------------------------------------------
 
 
+
+def _ensure_utc(value: datetime) -> datetime:
+    """The timestamp columns hold naive UTC values; tag them so JSON carries a +00:00 offset
+    and browsers do not read them as local time."""
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+UTCDateTime = Annotated[datetime, AfterValidator(_ensure_utc)]
+
 class ChartDataPoint(BaseModel):
     """A single time-bucketed metric snapshot for the live chart."""
 
     model_config = ConfigDict(from_attributes=True)
 
     time: str = Field(..., description="HH:MM:SS bucket label")
-    ctr: float = Field(..., description="Click-through rate for this bucket (%)")
-    fraud_rate: float = Field(..., description="Fraud rate for this bucket (%)")
+    ctr: Optional[float] = Field(default=None, description="Observed CTR for this bucket (%) = clicks / impressions; null when there were no impressions")
+    fraud_rate: Optional[float] = Field(default=None, description="Fraud events / events in this bucket (%)")
     events: int = Field(..., description="Total events recorded in this bucket")
+    predicted_ctr: Optional[float] = Field(default=None, description="Mean CTR-model prediction for this bucket (%)")
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +83,13 @@ class CampaignCardResponse(BaseModel):
     channel: str = Field(default="Programmatic", description="Ad channel / DSP")
     bid_strategy: str = Field(default="Target ROAS")
     status: str = Field(..., description="ACTIVE | PAUSED | COMPLETED")
+    # --- additive ML / real-CTR fields (defaults keep older clients working) ---
+    impressions: int = Field(default=0, description="Impression events (clicked = false)")
+    actual_ctr: float = Field(default=0.0, description="Observed CTR % = clicks / impressions")
+    predicted_ctr: float = Field(default=0.0, description="Mean CTR-model prediction (%)")
+    avg_fraud_probability: float = Field(
+        default=0.0, description="Mean fraud-model probability across predictions (%)"
+    )
 
 
 class CampaignIntelligenceResponse(BaseModel):
@@ -96,8 +114,16 @@ class TopAdResponse(BaseModel):
     campaign_name: str
     format: str
     category: str
-    ctr: float
-    revenue: float
+    ctr: float = Field(..., description="Observed CTR % = clicks / impressions")
+    revenue: float = Field(
+        ..., description="Campaign revenue allocated by this ad's share of clean clicks (estimate)"
+    )
+    # --- additive fields (defaults keep older clients working) ---
+    campaign_id: Optional[int] = None
+    impressions: int = 0
+    clicks: int = 0
+    fraud_clicks: int = 0
+    predicted_ctr: float = Field(default=0.0, description="Mean CTR-model prediction (%)")
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +142,7 @@ class ReportResponse(BaseModel):
     pages: int
     size_mb: float
     file_path: str
-    created_at: datetime
+    created_at: UTCDateTime
 
 
 # ---------------------------------------------------------------------------
@@ -132,9 +158,9 @@ class ScheduledReportResponse(BaseModel):
     schedule_id: int
     name: str
     frequency: str = Field(..., description="Daily | Weekly | Monthly")
-    next_run: datetime
+    next_run: UTCDateTime
     enabled: bool
-    created_at: datetime
+    created_at: UTCDateTime
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +176,7 @@ class FraudFeedItemResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     event_id: int
-    timestamp: datetime
+    timestamp: UTCDateTime
     ip_address: str
     fraud_score: float = Field(..., ge=0.0, le=1.0)
     fraud_category: str
@@ -188,6 +214,13 @@ class FraudSummaryResponse(BaseModel):
     clean_percent: float
     suspicious_percent: float
     blocked_percent: float
+    # --- additive fields (defaults keep older clients working) ---
+    metrics_source: str = Field(
+        default="unavailable",
+        description="offline_eval when precision / recall come from the saved evaluation file, else unavailable",
+    )
+    window_hours: int = Field(default=24, description="Lookback window for the percentages")
+    scored_events: int = Field(default=0, description="Events scored by the fraud model in the window")
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +236,7 @@ class PlacementLogResponse(BaseModel):
     action: str
     expected_reward: float = Field(..., description="Expected reward from agent")
     episode: int
-    created_at: datetime
+    created_at: UTCDateTime
 
 
 class PlacementAgentResponse(BaseModel):
@@ -227,9 +260,10 @@ class CampaignChartUpdate(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     time: str
-    ctr: float
-    fraud_rate: float
+    ctr: Optional[float] = None
+    fraud_rate: Optional[float] = None
     events: int
+    predicted_ctr: Optional[float] = None
 
 
 class CampaignLiveUpdate(BaseModel):
@@ -242,6 +276,13 @@ class CampaignLiveUpdate(BaseModel):
     fraud_blocked_today: int
     avg_latency_ms: float
     timestamp: str = Field(..., description="ISO 8601 timestamp of the update")
+    # --- additive live ML fields (last minute / last 15 minutes) ---
+    ctr: Optional[float] = Field(default=None, description="Observed CTR over the last minute (%); null when no impressions")
+    predicted_ctr: Optional[float] = Field(default=None, description="Mean predicted CTR over the last minute (%); null when no events")
+    fraud_rate: Optional[float] = Field(default=None, description="Fraud events / events over the last minute (%); null when no events")
+    prediction_count_15m: int = Field(default=0, description="ML predictions in the last 15 minutes")
+    high_risk_count_15m: int = Field(default=0, description="Predictions with fraud probability >= 0.5 in the last 15 minutes")
+    p95_latency_ms: Optional[float] = Field(default=None, description="p95 inference latency, last 15 minutes (ms)")
 
 
 class FraudFeedUpdate(BaseModel):
@@ -250,7 +291,7 @@ class FraudFeedUpdate(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     event_id: int
-    timestamp: datetime
+    timestamp: UTCDateTime
     ip_address: str
     fraud_score: float
     fraud_category: str
@@ -275,5 +316,89 @@ class SHAPCampaignResponse(BaseModel):
     campaign_id: int
     campaign_name: str
     predicted_ctr: float
-    auc_score: float
+    auc_score: Optional[float] = Field(
+        default=None, description="Offline AUC if known; null for live-derived rows"
+    )
     features: List[SHAPFeatureResponse]
+    source: str = Field(default="live", description="live | seed")
+
+
+
+# ---------------------------------------------------------------------------
+# 10. Campaign Model Insights (CTR / fraud / recommendation health)
+# ---------------------------------------------------------------------------
+
+
+class CTRModelInsight(BaseModel):
+    """Health of the CTR model over the live window (probabilities are 0-1)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    status: str = Field(..., description="healthy | no_data")
+    prediction_count: int
+    average_prediction: Optional[float] = None
+    min_prediction: Optional[float] = None
+    max_prediction: Optional[float] = None
+
+
+class FraudModelInsight(BaseModel):
+    """Health of the fraud model over the live window (risks are 0-1)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    status: str = Field(..., description="healthy | no_data")
+    prediction_count: int
+    average_risk: Optional[float] = None
+    min_risk: Optional[float] = None
+    max_risk: Optional[float] = None
+    high_risk_count: int = Field(0, description="fraud_probability >= 0.5")
+    critical_count: int = Field(0, description="fraud_probability >= 0.9")
+
+
+class RecommendationInsight(BaseModel):
+    """Health of the recommendation engine over the live window."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    status: str = Field(..., description="healthy | no_data")
+    recommendation_count: int
+    unique_ads: int
+    average_score: Optional[float] = None
+
+
+class LatencyInsight(BaseModel):
+    """End-to-end ML inference latency over the live window (ms)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    average_ms: Optional[float] = None
+    p95_ms: Optional[float] = None
+
+
+class CampaignModelInsightItem(BaseModel):
+    """Per-campaign ML behaviour over the live window."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    campaign_id: int
+    campaign_name: str
+    prediction_count: int
+    avg_click_probability: Optional[float] = None
+    avg_fraud_probability: Optional[float] = None
+    high_risk_count: int = 0
+    avg_recommendation_score: Optional[float] = None
+    avg_latency_ms: Optional[float] = None
+
+
+class CampaignModelInsightsResponse(BaseModel):
+    """Live ML intelligence for the Campaigns page."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    timestamp: UTCDateTime
+    window_minutes: int
+    ctr_model: CTRModelInsight
+    fraud_model: FraudModelInsight
+    recommendation_engine: RecommendationInsight
+    latency: LatencyInsight
+    campaigns: List[CampaignModelInsightItem] = Field(default_factory=list)

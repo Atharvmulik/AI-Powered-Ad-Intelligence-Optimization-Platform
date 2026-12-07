@@ -4,13 +4,16 @@ import joblib
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import json
 from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
     confusion_matrix,
     classification_report,
     ConfusionMatrixDisplay,
-    precision_recall_curve
+    precision_recall_curve,
+    precision_score,
+    recall_score
 )
 from sklearn.model_selection import train_test_split
 import os
@@ -128,3 +131,16 @@ print("Saved: ml/reports/fraud_score_distribution.png")
 print(f"\n Evaluation complete.")
 print(f"    Final AUC-ROC: {auc:.4f}")
 print(f"    Reports saved in: ml/reports/")
+
+# --- ADD AT THE END of backend/ml/evaluate_fraud.py -------------------------
+# Saves the offline precision/recall so the Campaigns "Fraud Summary" can show
+# real numbers (read from ml/reports/fraud_metrics.json by campaigns_service.py).
+
+metrics = {
+    "precision": float(precision_score(y_test, y_pred)),   # fraud class
+    "recall": float(recall_score(y_test, y_pred)),
+    "auc": float(auc),
+}
+with open("ml/reports/fraud_metrics.json", "w") as f:
+    json.dump(metrics, f)
+print("Saved: ml/reports/fraud_metrics.json", metrics)

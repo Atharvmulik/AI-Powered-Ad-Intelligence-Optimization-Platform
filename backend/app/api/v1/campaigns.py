@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.session import get_db
 from app.schemas.campaigns import (
     CampaignIntelligenceResponse,
+    CampaignModelInsightsResponse,
     FraudFeedResponse,
     FraudSummaryResponse,
     LiveOverviewResponse,
@@ -294,4 +295,32 @@ async def shap_insights(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to fetch SHAP insights.",
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# 10. Campaign Model Insights
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/model-insights",
+    response_model=CampaignModelInsightsResponse,
+    summary="Campaign ML Model Insights",
+    description=(
+        "Live health of the CTR, fraud and recommendation models over the last "
+        "15 minutes (prediction counts, probability ranges, high-risk counts, "
+        "inference latency avg / p95), plus a per-campaign breakdown."
+    ),
+)
+async def model_insights(
+    service: CampaignsService = Depends(get_campaigns_service),
+) -> CampaignModelInsightsResponse:
+    try:
+        return await service.get_campaign_model_insights()
+    except Exception as exc:
+        logger.error("GET /model-insights failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to fetch campaign model insights.",
         ) from exc

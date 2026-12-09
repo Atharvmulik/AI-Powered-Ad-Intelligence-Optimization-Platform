@@ -17,6 +17,7 @@ from app.synthetic.config import SimulationConfig
 from app.synthetic.db_writer import SyntheticEventWriter
 from app.synthetic.event_generator import EventGenerator, choose_users, load_reference_data
 from app.synthetic.ml_inference import FraudPredictor, RecommendationEngine, CTRInferenceAdapter
+from app.kafka_producer import kafka_event_producer
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +135,22 @@ async def run(config: SimulationConfig) -> Counter[str]:
                             "ad_id": event.ad_id,
                         }
                     )
+                    # Publish raw generated event to Kafka before inference
+                    if settings.kafka_enabled:
+                        try:
+                            kafka_result = await kafka_event_producer.publish_raw_event(event)
+
+                            log.info(
+                                "Raw event published to Kafka: event_id=%s",
+                                kafka_result["event_id"],
+                            )
+
+                        except Exception:
+                            log.exception(
+                                "Kafka publish failed for event_id=%s. "
+                                "Continuing with existing Neon persistence.",
+                                event.event_id,
+                            )
 
                     event.ctr_result = ctr_adapter.predict(event_dict)
                     if event.ctr_result is None:

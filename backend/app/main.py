@@ -42,6 +42,7 @@ from app.websocket.campaigns_ws import router as campaigns_ws_router
 from app.websocket.analytics_ws import router as analytics_ws_router
 from app.api.v1.analytics import router as analytics_router
 from app.api.v1.auth import router as auth_router
+from app.kafka_producer import kafka_event_producer
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -81,7 +82,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             elif result["status"] == "down":
                 logger.warning("%s is enabled but unreachable: %s", name.capitalize(), result.get("error"))
     # ────────────────────────────────────────────────────────────────────
-
+    # Kafka startup — additive, does not block API startup
+    if settings.kafka_enabled:
+        try:
+            await kafka_event_producer.start()
+        except Exception:
+            logger.exception(
+                "Kafka producer startup failed. API remains available."
+            )
     # ── Kafka producer startup stub (activated in a later phase) ────────
     # from app.db.session import kafka_producer
     # await kafka_producer.start()
@@ -90,8 +98,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield  # application is running
 
     # Shutdown
-    logger.info("Shutting down …")
-    await engine.dispose()
+    # Kafka shutdown
+    try:
+        await kafka_event_producer.stop()
+    except Exception:
+        logger.exception("Kafka producer shutdown failed.")
+        logger.info("Shutting down …")
+        await engine.dispose()
+    
     try:
         await redis_client.aclose()   # release Redis connections (safe if never used)
     except Exception:  # noqa: BLE001

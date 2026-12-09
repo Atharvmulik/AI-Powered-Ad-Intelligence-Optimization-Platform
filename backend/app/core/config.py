@@ -57,9 +57,20 @@ def _env_float(name: str, default: float) -> float:
 class InfraSettings:
     redis_enabled: bool
     redis_url: str
+
     kafka_enabled: bool
     kafka_bootstrap_servers: str
+
+    # Phase 3: Kafka producer settings
+    kafka_raw_events_topic: str
+    kafka_client_id: str
+    kafka_request_timeout_ms: int
+    kafka_delivery_timeout_ms: int
+    kafka_linger_ms: int
+    kafka_max_batch_size: int
+
     infra_check_timeout_s: float
+
     cache_enabled: bool
     cache_key_prefix: str
     cache_op_timeout_s: float
@@ -70,13 +81,53 @@ def load_infra_settings() -> InfraSettings:
     return InfraSettings(
         redis_enabled=_env_flag("REDIS_ENABLED", False),
         redis_url=os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"),
+
         kafka_enabled=_env_flag("KAFKA_ENABLED", False),
-        kafka_bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092"),
-        infra_check_timeout_s=_env_float("INFRA_CHECK_TIMEOUT_SECONDS", 3.0),
+        kafka_bootstrap_servers=os.getenv(
+            "KAFKA_BOOTSTRAP_SERVERS",
+            "127.0.0.1:9092",
+        ),
+
+        # Phase 3: Kafka producer settings
+        kafka_raw_events_topic=os.getenv(
+            "KAFKA_RAW_EVENTS_TOPIC",
+            "ad.events.raw",
+        ),
+        kafka_client_id=os.getenv(
+            "KAFKA_CLIENT_ID",
+            "adai-event-producer",
+        ),
+        kafka_request_timeout_ms=int(
+            os.getenv("KAFKA_REQUEST_TIMEOUT_MS", "40000")
+        ),
+        kafka_delivery_timeout_ms=int(
+            os.getenv("KAFKA_DELIVERY_TIMEOUT_MS", "120000")
+        ),
+        kafka_linger_ms=int(
+            os.getenv("KAFKA_LINGER_MS", "10")
+        ),
+        kafka_max_batch_size=int(
+            os.getenv("KAFKA_MAX_BATCH_SIZE", "16384")
+        ),
+
+        infra_check_timeout_s=_env_float(
+            "INFRA_CHECK_TIMEOUT_SECONDS",
+            3.0,
+        ),
+
         cache_enabled=_env_flag("CACHE_ENABLED", True),
-        cache_key_prefix=os.getenv("CACHE_KEY_PREFIX", "adai:v1").strip().rstrip(":"),
-        cache_op_timeout_s=_env_float("CACHE_OP_TIMEOUT_SECONDS", 1.0),
-        cache_failure_cooldown_s=_env_float("CACHE_FAILURE_COOLDOWN_SECONDS", 10.0),
+        cache_key_prefix=os.getenv(
+            "CACHE_KEY_PREFIX",
+            "adai:v1",
+        ).strip().rstrip(":"),
+        cache_op_timeout_s=_env_float(
+            "CACHE_OP_TIMEOUT_SECONDS",
+            1.0,
+        ),
+        cache_failure_cooldown_s=_env_float(
+            "CACHE_FAILURE_COOLDOWN_SECONDS",
+            10.0,
+        ),
     )
 
 

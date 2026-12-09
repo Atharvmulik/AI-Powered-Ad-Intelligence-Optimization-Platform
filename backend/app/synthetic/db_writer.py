@@ -59,10 +59,17 @@ def _genuine_shap_attributions(ctr_result: dict) -> list[dict[str, object]]:
 class SyntheticEventWriter:
     """Write only supported rows; this class does not own database connectivity."""
 
-    def __init__(self, session: AsyncSession, batch_size: int = 100, fraud_event_threshold: float = 0.50) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        batch_size: int = 100,
+        fraud_event_threshold: float = 0.50,
+        strict: bool = False,
+    ) -> None:
         self.session = session
         self.batch_size = batch_size
         self.fraud_event_threshold = fraud_event_threshold
+        self.strict = strict
 
     async def write(self, events: Iterable[SyntheticEvent]) -> Counter[str]:
         event_list = list(events)
@@ -83,17 +90,21 @@ class SyntheticEventWriter:
                 log.info("Synthetic batch committed: %s", dict(counts))
             except Exception:
                 await self.session.rollback()
-                log.exception("Synthetic batch rolled back; continuing with later batches")
+                log.exception("Synthetic batch rolled back.")
+
+                if self.strict:
+                    raise
         return totals
 
     async def _write_batch(self, events: list[SyntheticEvent]) -> tuple[Counter[str], list[dict]]:
-        click_rows = []
-        recommendation_rows = []
+        
+        click_rows_by_event_id = {}
+        recommendation_rows_by_event_id = {}
         prediction_rows = []
         prediction_rows_by_event_id = {}
         shap_candidates_by_event_id = {}
         prediction_notifications = []
-        fraud_rows = []
+        fraud_rows_by_event_id = {}
         seen_event_ids = set()
         prediction_insert_count = 0
 
@@ -122,28 +133,30 @@ class SyntheticEventWriter:
                 )
                 continue
 
-            click_rows.append(
-                {
-                    "timestamp": event.timestamp,
-                    "user_id": event.user_id,
-                    "ad_id": event.ad_id,
-                    "campaign_id": event.campaign_id,
-                    "clicked": bool(event.clicked),
-                    "predicted_ctr": float(click_prediction),
-                    "actual_outcome": int(bool(event.clicked)),
-                    "location": event.location,
-                }
-            )
+            
+            click_rows_by_event_id[event.event_id] = {
+                "timestamp": event.timestamp,
+                "user_id": event.user_id,
+                "ad_id": event.ad_id,
+                "campaign_id": event.campaign_id,
+                "clicked": bool(event.clicked),
+                "predicted_ctr": float(click_prediction),
+                "actual_outcome": int(bool(event.clicked)),
+                "location": event.location,
+            }
 
-            recommendation_rows.append(
-                {
-                    "timestamp": event.timestamp,
-                    "user_id": event.user_id,
-                    "ad_id": event.ad_id,
-                    "recommendation_score": float(recommendation_value),
-                    "explanation": recommendation_result.get("explanation") or event.recommendation_explanation,
-                }
-            )
+
+            
+            recommendation_rows_by_event_id[event.event_id] = {
+                "timestamp": event.timestamp,
+                "user_id": event.user_id,
+                "ad_id": event.ad_id,
+                "recommendation_score": float(recommendation_value),
+                "explanation": (
+                    recommendation_result.get("explanation")
+                    or event.recommendation_explanation
+                ),
+            }
 
             prediction_row = {
                 "event_id": event.event_id,
@@ -165,23 +178,32 @@ class SyntheticEventWriter:
                 _genuine_shap_attributions(ctr_result),
             )
 
+            
             if float(fraud_score) >= self.fraud_event_threshold:
-                fraud_rows.append(
-                    {
-                        "timestamp": event.timestamp,
-                        "user_id": event.user_id,
-                        "ip_address": event.ip,
-                        "fraud_score": float(fraud_score),
-                        "fraud_category": "Bot Farm" if event.profile_name == "suspicious_high_frequency" else "Fake Traffic",
-                        "status": "Blocked" if float(fraud_score) >= 0.80 else "Pending",
-                        "severity": "CRITICAL" if float(fraud_score) >= 0.90 else "HIGH" if float(fraud_score) >= 0.70 else "LOW",
-                    }
-                )
+                fraud_rows_by_event_id[event.event_id] = {
+                    "timestamp": event.timestamp,
+                    "user_id": event.user_id,
+                    "ip_address": event.ip,
+                    "fraud_score": float(fraud_score),
+                    "fraud_category": (
+                        "Bot Farm"
+                        if event.profile_name == "suspicious_high_frequency"
+                        else "Fake Traffic"
+                    ),
+                    "status": (
+                        "Blocked"
+                        if float(fraud_score) >= 0.80
+                        else "Pending"
+                    ),
+                    "severity": (
+                        "CRITICAL"
+                        if float(fraud_score) >= 0.90
+                        else "HIGH"
+                        if float(fraud_score) >= 0.70
+                        else "LOW"
+                    ),
+                }
 
-        if click_rows:
-            await self.session.execute(insert(ClickEvent), click_rows)
-        if recommendation_rows:
-            await self.session.execute(insert(RecommendationLog), recommendation_rows)
         if prediction_rows:
             inserted_result = await self.session.execute(
                 pg_insert(MLPredictionLog)
@@ -191,6 +213,44 @@ class SyntheticEventWriter:
             )
             new_event_ids = set(inserted_result.scalars().all())
             prediction_insert_count = len(new_event_ids)
+
+            # Keep related rows only for prediction records newly inserted
+            # into MLPredictionLog. Duplicate event_ids are skipped.
+            new_click_rows = [
+                click_rows_by_event_id[event_id]
+                for event_id in new_event_ids
+                if event_id in click_rows_by_event_id
+            ]
+
+            new_recommendation_rows = [
+                recommendation_rows_by_event_id[event_id]
+                for event_id in new_event_ids
+                if event_id in recommendation_rows_by_event_id
+            ]
+
+            new_fraud_rows = [
+                fraud_rows_by_event_id[event_id]
+                for event_id in new_event_ids
+                if event_id in fraud_rows_by_event_id
+            ]
+
+            if new_click_rows:
+                await self.session.execute(
+                    insert(ClickEvent),
+                    new_click_rows,
+                )
+
+            if new_recommendation_rows:
+                await self.session.execute(
+                    insert(RecommendationLog),
+                    new_recommendation_rows,
+                )
+
+            if new_fraud_rows:
+                await self.session.execute(
+                    insert(FraudEvent),
+                    new_fraud_rows,
+                )
 
             prediction_result = await self.session.execute(
                 select(MLPredictionLog.event_id, MLPredictionLog.prediction_id).where(
@@ -254,14 +314,15 @@ class SyntheticEventWriter:
                         },
                     }
                 )
-        if fraud_rows:
-            await self.session.execute(insert(FraudEvent), fraud_rows)
+        
         return (
-            Counter(
-                click_events=len(click_rows),
-                recommendation_logs=len(recommendation_rows),
+           Counter(
+                click_events=len(new_click_rows) if prediction_rows else 0,
+                recommendation_logs=(
+                    len(new_recommendation_rows) if prediction_rows else 0
+                ),
                 ml_prediction_logs=prediction_insert_count,
-                fraud_events=len(fraud_rows),
+                fraud_events=len(new_fraud_rows) if prediction_rows else 0,
             ),
             prediction_notifications,
         )

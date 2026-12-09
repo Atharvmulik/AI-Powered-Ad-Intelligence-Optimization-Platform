@@ -69,13 +69,21 @@ class InfraSettings:
     kafka_linger_ms: int
     kafka_max_batch_size: int
 
+    # Phase 4 and Phase 5 Kafka settings
+    kafka_predictions_topic: str
+    kafka_dlq_topic: str
+    kafka_inference_group_id: str
+    kafka_persistence_group_id: str
+    kafka_consumer_max_retries: int
+    kafka_consumer_retry_backoff_seconds: float
+    kafka_inference_cache_ttl_seconds: int
+
     infra_check_timeout_s: float
 
     cache_enabled: bool
     cache_key_prefix: str
     cache_op_timeout_s: float
     cache_failure_cooldown_s: float
-
 
 def load_infra_settings() -> InfraSettings:
     return InfraSettings(
@@ -108,6 +116,37 @@ def load_infra_settings() -> InfraSettings:
         ),
         kafka_max_batch_size=int(
             os.getenv("KAFKA_MAX_BATCH_SIZE", "16384")
+        ),
+        kafka_predictions_topic=os.getenv(
+            "KAFKA_PREDICTIONS_TOPIC",
+            "ad.events.predictions",
+        ),
+
+        kafka_dlq_topic=os.getenv(
+            "KAFKA_DLQ_TOPIC",
+            "ad.events.dlq",
+        ),
+
+        kafka_inference_group_id=os.getenv(
+            "KAFKA_INFERENCE_GROUP_ID",
+            "adai-ml-inference",
+        ),
+
+        kafka_persistence_group_id=os.getenv(
+            "KAFKA_PERSISTENCE_GROUP_ID",
+            "adai-db-persistence",
+        ),
+
+        kafka_consumer_max_retries=int(
+            os.getenv("KAFKA_CONSUMER_MAX_RETRIES", "3")
+        ),
+
+        kafka_consumer_retry_backoff_seconds=float(
+            os.getenv("KAFKA_CONSUMER_RETRY_BACKOFF_SECONDS", "2")
+        ),
+
+        kafka_inference_cache_ttl_seconds=int(
+            os.getenv("KAFKA_INFERENCE_CACHE_TTL_SECONDS", "86400")
         ),
 
         infra_check_timeout_s=_env_float(

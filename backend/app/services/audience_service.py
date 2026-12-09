@@ -30,6 +30,7 @@ from typing import List, Optional
 from sqlalchemy import asc, case, delete as sa_delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import cache_get, cache_invalidate, cache_set
 from app.schemas.audience import (
     AgeBreakdown,
     AudienceDemographicsResponse,
@@ -67,24 +68,13 @@ def _models():
 # ---------------------------------------------------------------------------
 
 async def _cache_get(key: str) -> Optional[str]:
-    """
-    Redis GET stub.
-
-    Replace with:
-        value = await redis_client.get(key)
-        return value.decode() if value else None
-    """
-    return None  # pragma: no cover
+    """Redis GET via the shared cache helper (None on a miss or when Redis is down)."""
+    return await cache_get(key)
 
 
 async def _cache_set(key: str, value: str, ttl_seconds: int = 30) -> None:
-    """
-    Redis SET stub.
-
-    Replace with:
-        await redis_client.setex(key, ttl_seconds, value)
-    """
-    return  # pragma: no cover
+    """Redis SET with TTL via the shared cache helper (no-op when Redis is down)."""
+    await cache_set(key, value, ttl_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +399,7 @@ class AudienceService:
         db.add(segment)
         await db.commit()
         await db.refresh(segment)
-
+        await cache_invalidate("audience:")
         await _publish_event(
             "audience-segment-created",
             {"segment_id": segment.id, "name": segment.name},
@@ -450,7 +440,7 @@ class AudienceService:
 
         await db.commit()
         await db.refresh(segment)
-
+        await cache_invalidate("audience:")
         await _publish_event("audience-segment-updated", {"segment_id": segment.id})
 
         return self._to_segment_response(segment)
@@ -484,7 +474,7 @@ class AudienceService:
         )
         await db.delete(segment)
         await db.commit()
-
+        await cache_invalidate("audience:")
         await _publish_event("audience-segment-deleted", {"segment_id": segment_id})
 
         return True

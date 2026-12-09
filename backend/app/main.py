@@ -7,6 +7,7 @@ Registers:
   - CORS middleware
   - Global exception handler
   - DB lifespan (engine connect / dispose)
+  - Redis / Kafka startup health check + GET /health/infra
 
 Run with:
     uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
@@ -22,8 +23,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.core.config import settings
+from app.core.infra_health import check_all, infra_health_endpoint
 from app.core.metrics import install_metrics
-from app.db.session import engine
+from app.db.session import engine, redis_client
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.aiinsight import router as aiinsight_router
 from app.api.v1 import ad_management
@@ -67,13 +70,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.critical("Cannot connect to PostgreSQL: %s", exc)
         raise
 
-    # ── Redis warm-up stub ──────────────────────────────────────────────
-    # from app.db.session import redis_client
-    # await redis_client.ping()
-    # logger.info("Redis connection verified.")
+    # ── Redis / Kafka connectivity check (informational, never fatal) ───
+    # The API keeps starting even if either service is down; results are
+    # logged here and available at GET /health/infra.
+    if settings.redis_enabled or settings.kafka_enabled:
+        infra = await check_all()
+        for name, result in infra.items():
+            if result["status"] == "up":
+                logger.info("%s connection verified: %s", name.capitalize(), result)
+            elif result["status"] == "down":
+                logger.warning("%s is enabled but unreachable: %s", name.capitalize(), result.get("error"))
     # ────────────────────────────────────────────────────────────────────
 
-    # ── Kafka producer startup stub ─────────────────────────────────────
+    # ── Kafka producer startup stub (activated in a later phase) ────────
     # from app.db.session import kafka_producer
     # await kafka_producer.start()
     # logger.info("Kafka producer started.")
@@ -83,6 +92,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Shutdown
     logger.info("Shutting down …")
     await engine.dispose()
+    try:
+        await redis_client.aclose()   # release Redis connections (safe if never used)
+    except Exception:  # noqa: BLE001
+        logger.debug("Redis client close failed", exc_info=True)
 
     # ── Kafka producer shutdown stub ────────────────────────────────────
     # await kafka_producer.stop()
@@ -119,6 +132,11 @@ def create_app() -> FastAPI:
 
     # ── Prometheus metrics (GET /metrics) ───────────────────────────────
     install_metrics(application)
+
+    # ── Infrastructure health (Redis / Kafka) ───────────────────────────
+    application.add_api_route(
+        "/health/infra", infra_health_endpoint, methods=["GET"], tags=["infra"]
+    )
 
     # ── REST routers ────────────────────────────────────────────────────
     application.include_router(dashboard_router, prefix="/api/v1")

@@ -1,0 +1,84 @@
+"""
+Infrastructure settings (Redis / Kafka / response cache).
+
+Follows the same convention as ``app/db/session.py``: read plain
+environment variables after ``load_dotenv()``.
+
+Environment variables
+---------------------
+REDIS_ENABLED                    : "true" / "false"  (default "false")
+REDIS_URL                        : e.g. redis://127.0.0.1:6379/0
+KAFKA_ENABLED                    : "true" / "false"  (default "false")
+KAFKA_BOOTSTRAP_SERVERS          : e.g. 127.0.0.1:9092
+INFRA_CHECK_TIMEOUT_SECONDS      : per-service health check timeout (default 3)
+
+Response cache (Phase 2; only active when REDIS_ENABLED=true)
+-------------------------------------------------------------
+CACHE_ENABLED                    : "true" / "false"  (default "true")
+CACHE_KEY_PREFIX                 : prefix for every cache key (default "adai:v1").
+                                   Bump the version (v2, v3 ...) to discard all
+                                   old cached data at once, e.g. after changing
+                                   a response schema.
+CACHE_OP_TIMEOUT_SECONDS         : max wait for one Redis cache command (default 1.0)
+CACHE_FAILURE_COOLDOWN_SECONDS   : after a Redis failure, skip the cache for this
+                                   long before trying again (default 10)
+
+``app/event_bus.py`` also reads REDIS_ENABLED from here and reuses the shared
+Redis client created in ``app/db/session.py``.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in _TRUE_VALUES
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass(frozen=True)
+class InfraSettings:
+    redis_enabled: bool
+    redis_url: str
+    kafka_enabled: bool
+    kafka_bootstrap_servers: str
+    infra_check_timeout_s: float
+    cache_enabled: bool
+    cache_key_prefix: str
+    cache_op_timeout_s: float
+    cache_failure_cooldown_s: float
+
+
+def load_infra_settings() -> InfraSettings:
+    return InfraSettings(
+        redis_enabled=_env_flag("REDIS_ENABLED", False),
+        redis_url=os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0"),
+        kafka_enabled=_env_flag("KAFKA_ENABLED", False),
+        kafka_bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092"),
+        infra_check_timeout_s=_env_float("INFRA_CHECK_TIMEOUT_SECONDS", 3.0),
+        cache_enabled=_env_flag("CACHE_ENABLED", True),
+        cache_key_prefix=os.getenv("CACHE_KEY_PREFIX", "adai:v1").strip().rstrip(":"),
+        cache_op_timeout_s=_env_float("CACHE_OP_TIMEOUT_SECONDS", 1.0),
+        cache_failure_cooldown_s=_env_float("CACHE_FAILURE_COOLDOWN_SECONDS", 10.0),
+    )
+
+
+# Import this object everywhere: ``from app.core.config import settings``
+settings: InfraSettings = load_infra_settings()

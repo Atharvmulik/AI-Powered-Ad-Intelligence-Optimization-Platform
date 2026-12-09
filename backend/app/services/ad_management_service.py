@@ -29,6 +29,7 @@ from urllib import response
 from sqlalchemy import func, select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import cache_get, cache_invalidate, cache_set
 from app.schemas.ad_management import (
     AnalysisLogMessage,
     ApplyActionResponse,
@@ -71,24 +72,18 @@ def _models():
 # ---------------------------------------------------------------------------
 
 async def _cache_get(key: str) -> Optional[str]:
-    """
-    Redis GET stub.
-
-    Replace with:
-        value = await redis_client.get(key)
-        return value.decode() if value else None
-    """
-    return None  # pragma: no cover
+    """Redis GET via the shared cache helper (None on a miss or when Redis is down)."""
+    return await cache_get(key)
 
 
 async def _cache_set(key: str, value: str, ttl_seconds: int = 30) -> None:
-    """
-    Redis SET stub.
+    """Redis SET with TTL via the shared cache helper (no-op when Redis is down)."""
+    await cache_set(key, value, ttl_seconds)
 
-    Replace with:
-        await redis_client.setex(key, ttl_seconds, value)
-    """
-    return  # pragma: no cover
+
+async def _invalidate_campaign_caches() -> None:
+    """A campaign was created / changed / deleted: drop every cached read that includes it."""
+    await cache_invalidate("ad_management:", "dashboard:", "analytics:")
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +454,7 @@ class AdManagementService:
             raise
 
         await db.refresh(campaign)
-
+        await _invalidate_campaign_caches()
         await _publish_event(
             "ad-campaigns",
             {
@@ -551,7 +546,7 @@ class AdManagementService:
             raise
 
         await db.refresh(campaign)
-
+        await _invalidate_campaign_caches()
         await _publish_event(
             "ad-campaigns",
             {
@@ -938,3 +933,5 @@ class AdManagementService:
         except Exception:
             await self._db.rollback()
             raise
+
+        await _invalidate_campaign_caches()

@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-
+from app.core.cache import apply_cache
 from app.schemas.analytics import (
     AIGrowthPredictionResponse,
     AnalyticsLiveUpdate,
@@ -2316,3 +2316,41 @@ class AnalyticsService:
         except Exception as exc:
             logger.exception("AnalyticsService.get_latest_terminal_log failed: %s", exc)
             raise
+
+
+
+
+# ---------------------------------------------------------------------------
+# Redis response cache policy (cache-aside, see app/core/cache.py)
+# ---------------------------------------------------------------------------
+# method name -> seconds the result is reused before it is re-read from Neon.
+# Because get_live_snapshot() calls these methods, the /ws/analytics/live push
+# loop benefits automatically: many open dashboards share one database read.
+# NOT cached on purpose:
+#   get_fraud_monitor / get_latest_fraud  - contain IP addresses, alert-style data
+#   get_terminal_logs / get_latest_*      - live log / tick feeds
+#   get_reports / get_scheduled_reports   - must show a new schedule immediately
+#   create_scheduled_export               - a write
+apply_cache(
+    AnalyticsService,
+    namespace="analytics",
+    schema_module="app.schemas.analytics",   # resolves quoted return types
+    ttls={
+        "get_ctr_trend": 5,
+        "get_overview": 10,
+        "get_click_distribution": 30,
+        "get_engagement": 30,
+        "get_device_split": 30,
+        "get_top_ads": 30,
+        "get_fraud_breakdown": 30,
+        "get_conversion_funnel": 30,
+        "get_campaign_performance": 30,
+        "get_ai_growth_prediction": 60,
+        "get_model_performance": 60,
+        "get_recommendation_performance": 60,
+        "get_user_interests": 60,
+        "get_placement_performance": 60,
+        "get_comparison": 60,
+        "get_shap_importance": 120,
+    },
+)

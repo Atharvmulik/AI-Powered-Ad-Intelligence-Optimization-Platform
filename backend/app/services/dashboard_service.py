@@ -14,6 +14,7 @@ from typing import List, Optional
 from sqlalchemy import and_, case, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import apply_cache, cache_get, cache_set
 from app.schemas.dashboard import (
     AIAdDecisionResponse,
     AIRecommendationResponse,
@@ -66,13 +67,13 @@ def _models():
 
 
 async def _cache_get(key: str) -> Optional[str]:
-    """Redis GET stub kept intentionally empty for the current architecture."""
-    return None  # pragma: no cover
+    """Redis GET via the shared cache helper (None on a miss or when Redis is down)."""
+    return await cache_get(key)
 
 
 async def _cache_set(key: str, value: str, ttl_seconds: int = 30) -> None:
-    """Redis SET stub kept intentionally empty for the current architecture."""
-    return  # pragma: no cover
+    """Redis SET with TTL via the shared cache helper (no-op when Redis is down)."""
+    await cache_set(key, value, ttl_seconds)
 
 
 async def _publish_event(topic: str, payload: dict) -> None:
@@ -1442,3 +1443,30 @@ class DashboardService:
             model_intelligence=await self.get_model_intelligence(),
             campaign_opportunities=(await self.get_campaign_opportunities()).opportunities,
         )
+
+# ---------------------------------------------------------------------------
+# Redis response cache policy (cache-aside, see app/core/cache.py)
+# ---------------------------------------------------------------------------
+# method name -> seconds the result is reused before it is re-read from Neon.
+# Short TTLs for live-looking numbers, longer for slow-moving ones.
+# NOT cached on purpose:
+#   get_fraud_alerts   - contains IP addresses and drives alerting
+#   get_live_snapshot  - the WebSocket "live" frame (its inner sections ARE cached)
+apply_cache(
+    DashboardService,
+    namespace="dashboard",
+    ttls={
+        "get_overview": 5,
+        "get_ctr_trend": 5,
+        "get_system_health": 5,
+        "get_executive_summary": 10,
+        "get_ai_ad_decision": 10,
+        "get_campaign_analytics": 15,
+        "get_top_ads": 15,
+        "get_geographic_traffic": 30,
+        "get_ai_recommendations": 30,
+        "get_campaign_opportunities": 30,
+        "get_model_intelligence": 60,
+        "get_campaign_explanations": 60,
+    },
+)

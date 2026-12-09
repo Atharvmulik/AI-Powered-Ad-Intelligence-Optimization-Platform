@@ -3,44 +3,43 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from typing import Any, Dict, Set
-
-try:  # pragma: no cover - optional convenience dependency
-    from dotenv import load_dotenv
-except Exception:  # pragma: no cover
-    def load_dotenv() -> bool:  # type: ignore[no-redef]
-        return False
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
-
-try:  # pragma: no cover - optional dependency, intentionally graceful
-    import redis.asyncio as redis
-except Exception:  # pragma: no cover
-    redis = None
-
 AIINSIGHT_PREDICTION_CHANNEL = "aiinsight:predictions"
+
+
+def _shared_redis_client():
+    """
+    Return the single shared Redis client from app/db/session.py, or None when
+    Redis is switched off (REDIS_ENABLED is not true) or cannot be imported.
+    The bus no longer builds a Redis client of its own.
+    """
+    try:
+        from app.core.config import settings  # noqa: PLC0415
+        if not settings.redis_enabled:
+            return None
+        from app.db.session import redis_client  # noqa: PLC0415
+        return redis_client
+    except Exception as exc:  # pragma: no cover - depends on runtime config
+        logger.warning("Redis unavailable for AI Insight event bus: %s", exc)
+        return None
 
 
 class AIInsightPredictionBus:
     """Shared bus for AI Insight prediction events.
 
-    Uses Redis Pub/Sub when REDIS_URL is configured. When Redis is unavailable
-    or unreachable, it falls back to an in-process asyncio queue bus so the
-    same-process synthetic writer and WebSocket server can still exchange events.
+    Uses Redis Pub/Sub when REDIS_ENABLED=true (through the shared client).
+    When Redis is unavailable or unreachable, it falls back to an in-process
+    asyncio queue bus so the same-process synthetic writer and WebSocket server
+    can still exchange events.
     """
 
-    def __init__(self, redis_url: str | None = None) -> None:
-        self._redis_url = redis_url or os.getenv("REDIS_URL")
-        self._redis_client = None
-        if redis is not None and self._redis_url:
-            try:
-                self._redis_client = redis.Redis.from_url(self._redis_url, decode_responses=True)
-            except Exception as exc:  # pragma: no cover - depends on runtime config
-                logger.warning("Redis unavailable for AI Insight event bus: %s", exc)
-                self._redis_client = None
+    def __init__(self, redis_client=None) -> None:
+        # An explicit client can be injected (useful for tests); otherwise reuse
+        # the shared one.
+        self._redis_client = redis_client if redis_client is not None else _shared_redis_client()
 
         self._local_queues: Set[asyncio.Queue[str]] = set()
         self._local_tasks: Dict[asyncio.Queue[str], asyncio.Task[None]] = {}

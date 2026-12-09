@@ -9,15 +9,23 @@ DATABASE_URL : str
     Async PostgreSQL DSN, e.g.
     postgresql+asyncpg://user:password@localhost:5432/adplatform
 
-Redis / Kafka stubs are co-located here as import-time singletons so
-every service can access them from one place once the infrastructure
-layers are wired up.
+The Redis client is co-located here as an import-time singleton so every
+service can access it from one place. The Kafka producer stub below is
+still inactive (it is activated in a later phase).
+
+Extra environment variables (see app/core/config.py)
+----------------------------------------------------
+REDIS_URL : str
+    e.g. redis://localhost:6379/0 (default). The client connects lazily,
+    so importing this module never fails when Redis is down.
 """
 
 from __future__ import annotations
 
 import os
 from typing import AsyncGenerator
+
+import redis.asyncio as aioredis
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -27,6 +35,8 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 from dotenv import load_dotenv
+
+from app.core.config import settings
 
 load_dotenv()
 # ---------------------------------------------------------------------------
@@ -91,24 +101,29 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 # ---------------------------------------------------------------------------
-# Redis client stub  (Redis-ready)
+# Redis client  (single shared instance)
 # ---------------------------------------------------------------------------
-# Uncomment and configure when the Redis layer is available:
+# redis.asyncio replaces the old ``aioredis`` package (now part of redis-py).
+# from_url() does NOT open a connection; the first command does. Short
+# timeouts keep a stopped Redis from freezing API requests.
 #
-# import aioredis
-#
-# REDIS_URL: str = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
-# redis_client: aioredis.Redis = aioredis.from_url(
-#     REDIS_URL,
-#     encoding="utf-8",
-#     decode_responses=True,
-# )
+# decode_responses=True -> GET returns ``str`` (not ``bytes``), matching
+# app/event_bus.py. Service stubs that call ``value.decode()`` must be
+# adjusted when caching is implemented.
+
+redis_client: aioredis.Redis = aioredis.from_url(
+    settings.redis_url,
+    encoding="utf-8",
+    decode_responses=True,
+    socket_connect_timeout=2,
+    socket_timeout=2,
+)
 
 
 # ---------------------------------------------------------------------------
 # Kafka producer stub  (Kafka-ready)
 # ---------------------------------------------------------------------------
-# Uncomment and configure when the Kafka layer is available:
+# Activated in a later phase (Kafka producer). Settings live in app/core/config.py.
 #
 # from aiokafka import AIOKafkaProducer
 # import json

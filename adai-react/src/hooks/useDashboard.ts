@@ -92,7 +92,12 @@ const normalizeCampaignOpportunities = (value: CampaignOpportunityResponse | Cam
 
 export function useDashboard() {
   const [state, setState] = useState<DashboardState>(INITIAL_STATE)
+  const [websocketConnected, setWebsocketConnected] = useState(false)
+  const [latestRealtimeEvent, setLatestRealtimeEvent] = useState<Record<string, unknown> | null>(null)
+  const [realtimeMetrics, setRealtimeMetrics] = useState<Record<string, number> | null>(null)
+  const [realtimeStatus, setRealtimeStatus] = useState<'available' | 'degraded' | 'unknown'>('unknown')
   const wsRef = useRef<WebSocket | null>(null)
+  const seenRealtimeEventIdsRef = useRef<Set<string>>(new Set())
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(false)
 
@@ -194,22 +199,8 @@ export function useDashboard() {
     }
   }, [clearReconnectTimer, fetchAll])
 
-  useEffect(() => {
-    const refreshFraudAlerts = async () => {
-      try {
-        const fraudAlerts = await dashboardService.getFraudAlerts()
-        setState((prev: DashboardState) => ({
-          ...prev,
-          fraudAlerts: fraudAlerts ?? [],
-        }))
-      } catch (error) {
-        console.warn('Failed to refresh dashboard fraud alerts:', error)
-      }
-    }
-
-    const intervalId = setInterval(refreshFraudAlerts, 5000)
-    return () => clearInterval(intervalId)
-  }, [])
+  // Fraud alerts are appended from the Kafka -> Redis -> WebSocket stream.
+  // The initial REST fetch in fetchAll supplies the historical 15-minute window.
 
   useEffect(() => {
     const refreshIntelligence = async () => {
@@ -234,7 +225,7 @@ export function useDashboard() {
       }
     }
 
-    const intervalId = setInterval(refreshIntelligence, 5000)
+    const intervalId = setInterval(refreshIntelligence, 60000)
     return () => clearInterval(intervalId)
   }, [])
 
@@ -260,7 +251,7 @@ export function useDashboard() {
           if (!mountedRef.current) {
             return
           }
-
+          setWebsocketConnected(true)
           clearReconnectTimer()
         }
 
@@ -274,6 +265,70 @@ export function useDashboard() {
 
             if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
               console.warn('Dashboard WebSocket ignored non-object payload:', payload)
+              return
+            }
+
+            if (payload.type === 'ad_event_update') {
+              const eventData = payload.event && typeof payload.event === 'object' ? payload.event : null
+              const metrics = payload.metrics && typeof payload.metrics === 'object' ? payload.metrics : null
+              const incomingEventId = eventData && typeof eventData.event_id === 'string' ? eventData.event_id : null
+              const isDuplicateEvent = incomingEventId ? seenRealtimeEventIdsRef.current.has(incomingEventId) : false
+              if (incomingEventId) {
+                seenRealtimeEventIdsRef.current.add(incomingEventId)
+                if (seenRealtimeEventIdsRef.current.size > 2000) {
+                  const oldest = seenRealtimeEventIdsRef.current.values().next().value
+                  if (oldest) seenRealtimeEventIdsRef.current.delete(oldest)
+                }
+              }
+              if (eventData && !isDuplicateEvent) setLatestRealtimeEvent(eventData as Record<string, unknown>)
+              if (!isDuplicateEvent && payload.fraud_alert && typeof payload.fraud_alert === 'object') {
+                const alert = payload.fraud_alert as Record<string, unknown>
+                setState((prev) => ({
+                  ...prev,
+                  fraudAlerts: [
+                    alert as DashboardState['fraudAlerts'][number],
+                    ...prev.fraudAlerts.filter((item) => item.timestamp !== alert.timestamp || item.ip_address !== alert.ip_address),
+                  ].slice(0, 20),
+                }))
+              }
+              if (metrics) {
+                const safeMetrics: Record<string, number> = {}
+                Object.entries(metrics).forEach(([key, value]) => {
+                  if (isFiniteNumber(value)) safeMetrics[key] = value
+                })
+                setRealtimeMetrics(safeMetrics)
+                setRealtimeStatus('available')
+                if (isFiniteNumber(safeMetrics.events_per_second)) {
+                  setState((prev) => prev.overview ? ({
+                    ...prev,
+                    overview: { ...prev.overview, events_per_second: safeMetrics.events_per_second },
+                  }) : prev)
+                }
+              }
+              return
+            }
+
+            if (payload.type === 'realtime_snapshot') {
+              const metrics = payload.metrics && typeof payload.metrics === 'object' ? payload.metrics : null
+              if (metrics) {
+                const safeMetrics: Record<string, number> = {}
+                Object.entries(metrics).forEach(([key, value]) => {
+                  if (isFiniteNumber(value)) safeMetrics[key] = value
+                })
+                setRealtimeMetrics(safeMetrics)
+                setRealtimeStatus('available')
+                if (isFiniteNumber(safeMetrics.events_per_second)) {
+                  setState((prev) => prev.overview ? ({
+                    ...prev,
+                    overview: { ...prev.overview, events_per_second: safeMetrics.events_per_second },
+                  }) : prev)
+                }
+              }
+              return
+            }
+
+            if (payload.type === 'realtime_status') {
+              setRealtimeStatus('degraded')
               return
             }
 
@@ -339,6 +394,7 @@ export function useDashboard() {
           }
 
           wsRef.current = null
+          setWebsocketConnected(false)
           clearReconnectTimer()
           reconnectTimerRef.current = setTimeout(() => {
             if (mountedRef.current) {
@@ -347,6 +403,7 @@ export function useDashboard() {
           }, WS_RECONNECT_DELAY_MS)
         }
       } catch (error) {
+        setWebsocketConnected(false)
         console.warn('Dashboard WebSocket connection failed:', error)
         if (mountedRef.current) {
           clearReconnectTimer()
@@ -374,5 +431,5 @@ export function useDashboard() {
     }
   }, [clearReconnectTimer])
 
-  return { ...state, refreshDashboard: fetchAll }
+  return { ...state, websocketConnected, latestRealtimeEvent, realtimeMetrics, realtimeStatus, refreshDashboard: fetchAll }
 }

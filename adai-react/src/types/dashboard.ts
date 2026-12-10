@@ -148,6 +148,10 @@ export type WebSocketLivePayload = {
   ai_decision?: AiAdDecision | null
   model_intelligence?: ModelIntelligence | null
   campaign_opportunities?: CampaignOpportunity[] | null
+  type?: string
+  event?: Record<string, unknown>
+  metrics?: Record<string, number>
+  recent_events?: Array<Record<string, unknown>>
 }
 
 export type DashboardState = {

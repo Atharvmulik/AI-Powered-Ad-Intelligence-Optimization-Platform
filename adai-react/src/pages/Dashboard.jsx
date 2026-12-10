@@ -34,6 +34,9 @@ export default function Dashboard() {
     campaignOpportunities,
     aiAdDecisionError,
     modelIntelligenceError,
+    websocketConnected,
+    latestRealtimeEvent,
+    realtimeStatus,
     loading,
     error,
     refreshDashboard,
@@ -317,7 +320,7 @@ export default function Dashboard() {
       ====================================================== */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-stack-lg">
 
-        <TerminalLogs />
+        <TerminalLogs connected={websocketConnected} latestEvent={latestRealtimeEvent} realtimeStatus={realtimeStatus} />
 
         <FraudAlertCenter fraudAlerts={fraudAlerts} />
 

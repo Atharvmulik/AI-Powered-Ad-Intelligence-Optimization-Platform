@@ -102,9 +102,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         await kafka_event_producer.stop()
     except Exception:
-        logger.exception("Kafka producer shutdown failed.")
-        logger.info("Shutting down …")
-        await engine.dispose()
+                logger.exception("Kafka producer shutdown failed.")
+
+    logger.info("Shutting down …")
+    await engine.dispose()
     
     try:
         await redis_client.aclose()   # release Redis connections (safe if never used)

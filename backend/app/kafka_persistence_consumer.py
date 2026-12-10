@@ -11,9 +11,12 @@ from datetime import datetime
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka.errors import ConsumerStoppedError
+from sqlalchemy import text
 
 from app.core.config import settings
 from app.db.session import AsyncSessionLocal
+from app.kafka_producer import json_serializer
 from app.synthetic.db_writer import SyntheticEventWriter
 from app.synthetic.event_generator import SyntheticEvent
 from aiokafka.structs import OffsetAndMetadata, TopicPartition
@@ -21,15 +24,7 @@ from aiokafka.structs import OffsetAndMetadata, TopicPartition
 log = logging.getLogger(__name__)
 
 
-def _json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value,
-        default=lambda obj: obj.isoformat()
-        if hasattr(obj, "isoformat")
-        else str(obj),
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+_json_bytes = json_serializer  # NumPy-safe, NaN-safe (shared with the producer)
 
 
 class KafkaPersistenceConsumer:
@@ -59,9 +54,6 @@ class KafkaPersistenceConsumer:
             client_id="adai-persistence-consumer",
             enable_auto_commit=False,
             auto_offset_reset="earliest",
-            value_deserializer=lambda value: json.loads(
-                value.decode("utf-8")
-            ),
         )
 
         await self.consumer.start()
@@ -187,60 +179,122 @@ class KafkaPersistenceConsumer:
             # Writer commits the PostgreSQL transaction before returning.
             await writer.write([event])
 
+    async def _dlq_until_sent(self, payload: Any, error: Exception) -> None:
+        """Send to the DLQ. If the DLQ itself is unreachable, wait and retry instead of crashing."""
+        if not isinstance(payload, dict):
+            payload = {"raw_text": payload}
+        delay = 1.0
+        while True:
+            try:
+                await self._send_dlq(payload, error)
+                return
+            except Exception:
+                log.exception("DLQ publish failed; retrying in %.0fs", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+    async def _db_alive(self) -> bool:
+        try:
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("SELECT 1"))
+            return True
+        except Exception:
+            return False
+
+    async def _persist_batch(self, events: list[SyntheticEvent]) -> None:
+        """Write many events in ONE transaction / ONE database connection."""
+        async with AsyncSessionLocal() as session:
+            writer = SyntheticEventWriter(
+                session=session,
+                batch_size=len(events),
+                fraud_event_threshold=0.50,
+                strict=True,
+            )
+            await writer.write(events)
+
+    async def _persist_single_with_retries(self, payload: dict[str, Any]) -> None:
+        retries = 0
+        while True:
+            try:
+                await self._persist(payload)
+                return
+            except Exception as exc:
+                retries += 1
+                if retries > settings.kafka_consumer_max_retries:
+                    log.exception(
+                        "Database persistence permanently failed event_id=%s",
+                        payload.get("event_id"),
+                    )
+                    await self._dlq_until_sent(payload, exc)
+                    return
+                await asyncio.sleep(
+                    settings.kafka_consumer_retry_backoff_seconds * retries
+                )
+
+    async def _process_batches(self, batches: dict[Any, list[Any]]) -> None:
+        good: list[tuple[dict[str, Any], SyntheticEvent]] = []
+        total = 0
+
+        for messages in batches.values():
+            for message in messages:
+                total += 1
+                try:
+                    payload = json.loads(message.value.decode("utf-8"))
+                    good.append((payload, self._to_synthetic_event(payload)))
+                except Exception as exc:
+                    # A bad message (not JSON / missing fields) can never succeed: DLQ it now.
+                    await self._dlq_until_sent(
+                        message.value.decode("utf-8", errors="replace"), exc
+                    )
+
+        if good:
+            try:
+                await self._persist_batch([event for _, event in good])
+            except Exception as exc:
+                if not await self._db_alive():
+                    # Infrastructure problem: never dead-letter good data.
+                    # run() rewinds to these offsets and retries later.
+                    raise RuntimeError("Database unavailable; batch will be retried.") from exc
+                log.warning(
+                    "Batch of %d events failed (%s); retrying one by one to isolate the bad event(s).",
+                    len(good),
+                    exc,
+                )
+                for payload, _ in good:
+                    await self._persist_single_with_retries(payload)
+
+        # Every message in the batch is now stored or in the DLQ:
+        # commit the highest offset of each partition once.
+        await self.consumer.commit(
+            {
+                tp: OffsetAndMetadata(messages[-1].offset + 1, "")
+                for tp, messages in batches.items()
+            }
+        )
+        log.info("Persisted batch: %d messages (%d valid)", total, len(good))
+
     async def run(self) -> None:
         if self.consumer is None:
             return
 
-        async for message in self.consumer:
-            payload = message.value
-            retries = 0
-
-            while True:
-                try:
-                    await self._persist(payload)
-
-                    # DB transaction has committed. Commit Kafka offset after it.
-                    
-                    await self.consumer.commit(
-                        {
-                            TopicPartition(message.topic, message.partition):
-                                OffsetAndMetadata(message.offset + 1, "")
-                        }
-                    )
-
-
-                    log.info(
-                        "Persisted prediction event_id=%s",
-                        payload.get("event_id"),
-                    )
-                    break
-
-                except Exception as exc:
-                    retries += 1
-
-                    if retries > settings.kafka_consumer_max_retries:
-                        log.exception(
-                            "Database persistence permanently failed event_id=%s",
-                            payload.get("event_id"),
-                        )
-
-                        await self._send_dlq(payload, exc)
-
-                        # Commit only after DLQ publication succeeded.
-                        
-                        await self.consumer.commit(
-                            {
-                                TopicPartition(message.topic, message.partition):
-                                    OffsetAndMetadata(message.offset + 1, "")
-                            }
-                        )
-
-                        break
-
-                    await asyncio.sleep(
-                        settings.kafka_consumer_retry_backoff_seconds
-                        * retries
-                    )
-
+        while True:
+            batches: dict[Any, list[Any]] = {}
+            try:
+                batches = await self.consumer.getmany(
+                    timeout_ms=settings.kafka_persistence_batch_wait_ms,
+                    max_records=settings.kafka_persistence_batch_size,
+                )
+                if batches:
+                    await self._process_batches(batches)
+            except asyncio.CancelledError:
+                raise
+            except ConsumerStoppedError:
+                return
+            except Exception:
+                log.exception("Persistence batch failed; rewinding and retrying in 5s")
+                # Rewind so the uncommitted messages are fetched again (never skipped).
+                for tp, messages in batches.items():
+                    self.consumer.seek(tp, messages[0].offset)
+                await asyncio.sleep(5)
 
 kafka_persistence_consumer = KafkaPersistenceConsumer()

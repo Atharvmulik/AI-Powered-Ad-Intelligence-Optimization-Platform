@@ -77,6 +77,11 @@ class InfraSettings:
     kafka_consumer_max_retries: int
     kafka_consumer_retry_backoff_seconds: float
     kafka_inference_cache_ttl_seconds: int
+    kafka_start_timeout_seconds: float
+    kafka_send_timeout_seconds: float
+    kafka_failure_cooldown_seconds: float
+    kafka_persistence_batch_size: int
+    kafka_persistence_batch_wait_ms: int
 
     infra_check_timeout_s: float
 
@@ -145,8 +150,18 @@ def load_infra_settings() -> InfraSettings:
             os.getenv("KAFKA_CONSUMER_RETRY_BACKOFF_SECONDS", "2")
         ),
 
-        kafka_inference_cache_ttl_seconds=int(
-            os.getenv("KAFKA_INFERENCE_CACHE_TTL_SECONDS", "86400")
+                kafka_inference_cache_ttl_seconds=int(
+            os.getenv("KAFKA_INFERENCE_CACHE_TTL_SECONDS", "900")
+        ),
+
+        kafka_start_timeout_seconds=_env_float("KAFKA_START_TIMEOUT_SECONDS", 10.0),
+        kafka_send_timeout_seconds=_env_float("KAFKA_SEND_TIMEOUT_SECONDS", 5.0),
+        kafka_failure_cooldown_seconds=_env_float("KAFKA_FAILURE_COOLDOWN_SECONDS", 10.0),
+        kafka_persistence_batch_size=max(
+            1, int(os.getenv("KAFKA_PERSISTENCE_BATCH_SIZE", "50"))
+        ),
+        kafka_persistence_batch_wait_ms=max(
+            50, int(os.getenv("KAFKA_PERSISTENCE_BATCH_WAIT_MS", "500"))
         ),
 
         infra_check_timeout_s=_env_float(

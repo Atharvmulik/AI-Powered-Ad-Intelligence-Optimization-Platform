@@ -13,7 +13,8 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from pydantic import ValidationError
 
 from app.core.config import settings
-from app.db.session import redis_client
+from app.core.cache import cache_get, cache_set
+from app.kafka_producer import json_serializer
 from app.schemas.kafka_events import AdRawEvent
 from app.synthetic.activity_window import ActivityWindow
 from app.synthetic.ml_inference import (
@@ -26,15 +27,7 @@ from aiokafka.structs import OffsetAndMetadata, TopicPartition
 log = logging.getLogger(__name__)
 
 
-def _json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value,
-        default=lambda obj: obj.isoformat()
-        if hasattr(obj, "isoformat")
-        else str(obj),
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+_json_bytes = json_serializer  # NumPy-safe, NaN-safe (shared with the producer)
 
 
 class KafkaInferenceConsumer:
@@ -85,9 +78,6 @@ class KafkaInferenceConsumer:
             client_id="adai-inference-consumer",
             enable_auto_commit=False,
             auto_offset_reset="earliest",
-            value_deserializer=lambda value: json.loads(
-                value.decode("utf-8")
-            ),
         )
 
         await self.consumer.start()
@@ -133,23 +123,37 @@ class KafkaInferenceConsumer:
             key=str(payload["event_id"] or "invalid-event"),
         )
 
+    async def _dlq_until_sent(self, payload: Any, error: Exception) -> None:
+        """Send to the DLQ. If the DLQ itself is unreachable, wait and retry instead of crashing."""
+        delay = 1.0
+        while True:
+            try:
+                await self._send_dlq(payload, error)
+                return
+            except Exception:
+                log.exception("DLQ publish failed; retrying in %.0fs", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+    @staticmethod
+    def _dlq_payload(message: Any) -> Any:
+        """Decoded JSON when possible (keeps event_id visible in the DLQ), else the raw text."""
+        text = message.value.decode("utf-8", errors="replace")
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
     async def _get_cached_result(
         self,
         event_id: str,
     ) -> dict[str, Any] | None:
-        try:
-            value = await redis_client.get(
-                f"adai:inference:result:{event_id}"
-            )
-            if value:
+        value = await cache_get(f"inference:result:{event_id}")
+        if value:
+            try:
                 return json.loads(value)
-        except Exception:
-            log.warning(
-                "Inference result cache unavailable for event_id=%s",
-                event_id,
-                exc_info=True,
-            )
-
+            except ValueError:
+                log.warning("Discarding unreadable inference cache entry for event_id=%s", event_id)
         return None
 
     async def _cache_result(
@@ -157,19 +161,14 @@ class KafkaInferenceConsumer:
         event_id: str,
         result: dict[str, Any],
     ) -> None:
-        try: 
-            await redis_client.set(
-                f"adai:inference:result:{event_id}",
+        try:
+            await cache_set(
+                f"inference:result:{event_id}",
                 _json_bytes(result).decode("utf-8"),
-                ex=settings.kafka_inference_cache_ttl_seconds,
+                settings.kafka_inference_cache_ttl_seconds,
             )
-
         except Exception:
-            log.warning(
-                "Could not cache inference result for event_id=%s",
-                event_id,
-                exc_info=True,
-            )
+            log.warning("Could not cache inference result for event_id=%s", event_id, exc_info=True)
 
     def _infer(
         self,
@@ -234,19 +233,35 @@ class KafkaInferenceConsumer:
                 "explanation"
             ),
             "inference_latency_ms": total_latency,
-            "model_version": "existing-models-v1",
+            "model_version": "synthetic-v1.0",  # same value the database stores
         }
 
     async def _process_message(self, message: Any) -> None:
         if self.producer is None:
             raise RuntimeError("Inference producer unavailable.")
 
-        raw = message.value
+        try:
+            raw = json.loads(message.value.decode("utf-8"))
+        except Exception as exc:
+            # Not valid UTF-8 / JSON: park it in the DLQ and move on (never crash the worker).
+            await self._dlq_until_sent(message.value.decode("utf-8", errors="replace"), exc)
+            await self.consumer.commit(
+                {
+                    TopicPartition(message.topic, message.partition):
+                        OffsetAndMetadata(message.offset + 1, "")
+                }
+            )
+            log.warning(
+                "Undecodable raw message sent to DLQ (partition=%s offset=%s).",
+                message.partition,
+                message.offset,
+            )
+            return
 
         try:
             validated_event = AdRawEvent.model_validate(raw)
         except ValidationError as exc:
-            await self._send_dlq(raw, exc)
+            await self._dlq_until_sent(raw, exc)
             
             await self.consumer.commit(
                 {
@@ -300,42 +315,47 @@ class KafkaInferenceConsumer:
             result["fraud_probability"],
         )
 
+    async def _handle(self, message: Any) -> None:
+        """Process one message with retries. Failures end in the DLQ, never in an exception."""
+        retries = 0
+        while True:
+            try:
+                await self._process_message(message)
+                return
+            except Exception as exc:
+                retries += 1
+                if retries > settings.kafka_consumer_max_retries:
+                    log.exception(
+                        "Inference permanently failed (partition=%s offset=%s)",
+                        message.partition,
+                        message.offset,
+                    )
+                    await self._dlq_until_sent(self._dlq_payload(message), exc)
+                    await self.consumer.commit(
+                        {
+                            TopicPartition(message.topic, message.partition):
+                                OffsetAndMetadata(message.offset + 1, "")
+                        }
+                    )
+                    return
+
+                await asyncio.sleep(
+                    settings.kafka_consumer_retry_backoff_seconds * retries
+                )
+
     async def run(self) -> None:
         if self.consumer is None:
             return
 
-        async for message in self.consumer:
-            retries = 0
-
-            while True:
-                try:
-                    await self._process_message(message)
-                    break
-
-                except Exception as exc:
-                    retries += 1
-
-                    if retries > settings.kafka_consumer_max_retries:
-                        log.exception(
-                            "Inference permanently failed event_id=%s",
-                            message.value.get("event_id"),
-                        )
-
-                        await self._send_dlq(message.value, exc)
-                        
-                        await self.consumer.commit(
-                            {
-                                TopicPartition(message.topic, message.partition):
-                                    OffsetAndMetadata(message.offset + 1, "")
-                            }
-                        )
-
-                        break
-
-                    await asyncio.sleep(
-                        settings.kafka_consumer_retry_backoff_seconds
-                        * retries
-                    )
-
+        while True:
+            try:
+                async for message in self.consumer:
+                    await self._handle(message)
+                return  # the consumer was stopped
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Inference consumer loop error; resuming in 5s")
+                await asyncio.sleep(5)
 
 kafka_inference_consumer = KafkaInferenceConsumer()

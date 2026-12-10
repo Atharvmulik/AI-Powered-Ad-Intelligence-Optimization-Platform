@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 import os
 import uuid
@@ -22,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.asyncio
-async def test_synthetic_event_reaches_kafka():
+async def test_synthetic_event_reaches_kafka(monkeypatch):
 
     # Create a unique event ID for this test
     event_id = f"test_{uuid.uuid4().hex}"
@@ -56,6 +57,16 @@ async def test_synthetic_event_reaches_kafka():
         },
     )
 
+        # Publish to a dedicated test topic so the real pipeline never processes this event.
+    import app.kafka_producer as kafka_producer_module
+
+    test_topic = "ad.events.test"
+    monkeypatch.setattr(
+        kafka_producer_module,
+        "settings",
+        dataclasses.replace(settings, kafka_raw_events_topic=test_topic),
+    )
+
     await kafka_event_producer.start()
 
 
@@ -77,7 +88,7 @@ async def test_synthetic_event_reaches_kafka():
         result = await kafka_event_producer.publish_raw_event(sample_event)
 
         assert result["status"] == "published"
-        assert result["topic"] == settings.kafka_raw_events_topic
+        assert result["topic"] == test_topic
 
         topic_partition = TopicPartition(
             result["topic"],

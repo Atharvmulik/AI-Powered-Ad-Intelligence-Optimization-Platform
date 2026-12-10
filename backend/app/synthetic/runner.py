@@ -201,7 +201,17 @@ async def run(config: SimulationConfig) -> Counter[str]:
         )
                 # Start Kafka producer only in Kafka mode.
         if settings.kafka_enabled:
-            await kafka_event_producer.start()
+            while True:
+                try:
+                    await kafka_event_producer.start()
+                    break
+                except Exception as exc:
+                    log.warning(
+                        "Kafka not reachable yet (%s: %s); retrying in 5s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    await asyncio.sleep(5)
             log.info("Kafka producer initialized by synthetic runner.")
 
         try:
@@ -337,13 +347,14 @@ async def run(config: SimulationConfig) -> Counter[str]:
                     if settings.kafka_enabled:
                         try:
                             kafka_result = (
-                                await kafka_event_producer.publish_raw_event(
-                                    event
+                                await kafka_event_producer.publish_raw_event_with_retry(
+                                    event,
+                                    deadline=started + config.duration_seconds,
                                 )
                             )
 
-                            log.info(
-                                "Raw event published to Kafka: event_id=%s",
+                            log.debug(
+                                "Raw event queued for Kafka: event_id=%s",
                                 kafka_result["event_id"],
                             )
 
@@ -624,7 +635,10 @@ async def run(config: SimulationConfig) -> Counter[str]:
                 # Always stop Kafka producer when runner exits.
                 if settings.kafka_enabled:
                     await kafka_event_producer.stop()
-                    log.info("Kafka producer cleanup completed.")
+                    log.info(
+                        "Kafka producer cleanup completed. stats=%s",
+                        kafka_event_producer.stats,
+                    )
 
         log.info(
             "Synthetic traffic finished: sessions=%d inserted=%s",

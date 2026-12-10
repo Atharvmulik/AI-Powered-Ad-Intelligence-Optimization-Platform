@@ -18,6 +18,7 @@ from aiokafka.errors import KafkaError
 
 from app.core.config import settings
 from app.schemas.kafka_events import AdRawEvent
+from app.core.metrics import KAFKA_PRODUCER_MESSAGES_TOTAL
 
 
 logger = logging.getLogger(__name__)
@@ -165,8 +166,10 @@ class AdAIKafkaProducer:
         exc = future.exception()
         if exc is None:
             self.stats["delivered"] += 1
+            KAFKA_PRODUCER_MESSAGES_TOTAL.labels(outcome="delivered").inc()
         else:
             self.stats["failed"] += 1
+            KAFKA_PRODUCER_MESSAGES_TOTAL.labels(outcome="failed").inc()
             self._trip("delivery", exc)
 
     async def flush(self) -> None:
@@ -230,9 +233,11 @@ class AdAIKafkaProducer:
                 )
             except _KAFKA_ERRORS as exc:
                 self.stats["failed"] += 1
+                KAFKA_PRODUCER_MESSAGES_TOTAL.labels(outcome="failed").inc()
                 self._trip("send", exc)
                 raise
             self.stats["queued"] += 1
+            KAFKA_PRODUCER_MESSAGES_TOTAL.labels(outcome="queued").inc()
             future.add_done_callback(self._on_delivery)
             return {"status": "queued", "event_id": event_data["event_id"]}
 
@@ -245,9 +250,11 @@ class AdAIKafkaProducer:
             )
         except _KAFKA_ERRORS as exc:
             self.stats["failed"] += 1
+            KAFKA_PRODUCER_MESSAGES_TOTAL.labels(outcome="failed").inc()
             self._trip("send", exc)
             raise
         self.stats["delivered"] += 1
+        KAFKA_PRODUCER_MESSAGES_TOTAL.labels(outcome="delivered").inc()
 
         logger.info(
             "Kafka event published: event_id=%s topic=%s partition=%s offset=%s",

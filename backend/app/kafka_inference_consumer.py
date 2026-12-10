@@ -13,6 +13,11 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.core.metrics import (
+    KAFKA_CONSUMER_MESSAGES_TOTAL, KAFKA_CONSUMER_PROCESSING_SECONDS,
+    KAFKA_CONSUMER_RETRIES_TOTAL, KAFKA_DLQ_MESSAGES_TOTAL,
+    KAFKA_ML_INFERENCE_SECONDS, update_consumer_lag,
+)
 from app.core.cache import cache_get, cache_set
 from app.kafka_producer import json_serializer
 from app.schemas.kafka_events import AdRawEvent
@@ -122,6 +127,7 @@ class KafkaInferenceConsumer:
             payload,
             key=str(payload["event_id"] or "invalid-event"),
         )
+        KAFKA_DLQ_MESSAGES_TOTAL.labels(stage="ml_inference").inc()
 
     async def _dlq_until_sent(self, payload: Any, error: Exception) -> None:
         """Send to the DLQ. If the DLQ itself is unreachable, wait and retry instead of crashing."""
@@ -280,10 +286,14 @@ class KafkaInferenceConsumer:
         )
 
         if result is None:
-            result = await asyncio.to_thread(
-                self._infer,
-                validated_event,
-            )
+            inference_started = time.perf_counter()
+            try:
+                result = await asyncio.to_thread(
+                    self._infer,
+                    validated_event,
+                )
+            finally:
+                KAFKA_ML_INFERENCE_SECONDS.observe(time.perf_counter() - inference_started)
 
             # Cache the prediction before publishing it. On a retry after a
             # successful inference, this avoids another model invocation.
@@ -316,32 +326,46 @@ class KafkaInferenceConsumer:
         )
 
     async def _handle(self, message: Any) -> None:
-        """Process one message with retries. Failures end in the DLQ, never in an exception."""
+        """Process one message with retries and record processing metrics."""
+        started = time.perf_counter()
         retries = 0
-        while True:
-            try:
-                await self._process_message(message)
-                return
-            except Exception as exc:
-                retries += 1
-                if retries > settings.kafka_consumer_max_retries:
-                    log.exception(
-                        "Inference permanently failed (partition=%s offset=%s)",
-                        message.partition,
-                        message.offset,
-                    )
-                    await self._dlq_until_sent(self._dlq_payload(message), exc)
-                    await self.consumer.commit(
-                        {
-                            TopicPartition(message.topic, message.partition):
-                                OffsetAndMetadata(message.offset + 1, "")
-                        }
-                    )
+        try:
+            while True:
+                try:
+                    await self._process_message(message)
+                    KAFKA_CONSUMER_MESSAGES_TOTAL.labels(
+                        consumer="ml_inference", outcome="processed"
+                    ).inc()
                     return
-
-                await asyncio.sleep(
-                    settings.kafka_consumer_retry_backoff_seconds * retries
-                )
+                except Exception as exc:
+                    retries += 1
+                    KAFKA_CONSUMER_RETRIES_TOTAL.labels(consumer="ml_inference").inc()
+                    if retries > settings.kafka_consumer_max_retries:
+                        log.exception(
+                            "Inference permanently failed (partition=%s offset=%s)",
+                            message.partition,
+                            message.offset,
+                        )
+                        await self._dlq_until_sent(self._dlq_payload(message), exc)
+                        await self.consumer.commit(
+                            {
+                                TopicPartition(message.topic, message.partition):
+                                    OffsetAndMetadata(message.offset + 1, "")
+                            }
+                        )
+                        KAFKA_CONSUMER_MESSAGES_TOTAL.labels(
+                            consumer="ml_inference", outcome="dead_lettered"
+                        ).inc()
+                        return
+                    await asyncio.sleep(
+                        settings.kafka_consumer_retry_backoff_seconds * retries
+                    )
+        finally:
+            KAFKA_CONSUMER_PROCESSING_SECONDS.labels(
+                consumer="ml_inference"
+            ).observe(time.perf_counter() - started)
+            if self.consumer is not None:
+                await update_consumer_lag(self.consumer, "ml_inference")
 
     async def run(self) -> None:
         if self.consumer is None:

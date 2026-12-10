@@ -23,7 +23,9 @@ from app.db.session import redis_client
 
 
 async def check_redis() -> Dict[str, Any]:
+    from app.core.metrics import REDIS_MEMORY_USED_BYTES, REDIS_UP
     if not settings.redis_enabled:
+        REDIS_UP.set(0)
         return {"status": "disabled", "detail": "REDIS_ENABLED is not true"}
 
     started = time.perf_counter()
@@ -32,6 +34,7 @@ async def check_redis() -> Dict[str, Any]:
         await asyncio.wait_for(redis_client.ping(), timeout=settings.infra_check_timeout_s)
         latency_ms = round((time.perf_counter() - started) * 1000, 1)
     except Exception as exc:  # noqa: BLE001 - a health check must never raise
+        REDIS_UP.set(0)
         return {
             "status": "down",
             "url": settings.redis_url,
@@ -41,6 +44,7 @@ async def check_redis() -> Dict[str, Any]:
     # The version is only nice-to-have: some hosted Redis plans restrict INFO,
     # and that must not turn a working connection into "down".
     version = None
+    memory_used_bytes = None
     try:
         info = await asyncio.wait_for(
             redis_client.info("server"), timeout=settings.infra_check_timeout_s
@@ -48,17 +52,30 @@ async def check_redis() -> Dict[str, Any]:
         version = info.get("redis_version")
     except Exception:  # noqa: BLE001
         pass
+    try:
+        memory_info = await asyncio.wait_for(
+            redis_client.info("memory"), timeout=settings.infra_check_timeout_s
+        )
+        memory_used_bytes = int(memory_info.get("used_memory", 0)) or None
+        if memory_used_bytes is not None:
+            REDIS_MEMORY_USED_BYTES.set(memory_used_bytes)
+    except Exception:  # noqa: BLE001 - memory reporting is optional
+        pass
 
+    REDIS_UP.set(1)
     return {
         "status": "up",
         "url": settings.redis_url,
         "version": version,
         "latency_ms": latency_ms,
+        "memory_used_bytes": memory_used_bytes,
     }
 
 
 async def check_kafka() -> Dict[str, Any]:
+    from app.core.metrics import KAFKA_UP
     if not settings.kafka_enabled:
+        KAFKA_UP.set(0)
         return {"status": "disabled", "detail": "KAFKA_ENABLED is not true"}
 
     # Imported here so the API still starts if aiokafka were ever missing.
@@ -73,6 +90,7 @@ async def check_kafka() -> Dict[str, Any]:
     try:
         await asyncio.wait_for(admin.start(), timeout=timeout)
         topics = await asyncio.wait_for(admin.list_topics(), timeout=timeout)
+        KAFKA_UP.set(1)
         return {
             "status": "up",
             "bootstrap_servers": settings.kafka_bootstrap_servers,
@@ -80,6 +98,7 @@ async def check_kafka() -> Dict[str, Any]:
             "latency_ms": round((time.perf_counter() - started) * 1000, 1),
         }
     except Exception as exc:  # noqa: BLE001 - a health check must never raise
+        KAFKA_UP.set(0)
         return {
             "status": "down",
             "bootstrap_servers": settings.kafka_bootstrap_servers,

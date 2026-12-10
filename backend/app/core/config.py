@@ -74,6 +74,7 @@ class InfraSettings:
     kafka_dlq_topic: str
     kafka_inference_group_id: str
     kafka_persistence_group_id: str
+    kafka_realtime_group_id: str
     kafka_consumer_max_retries: int
     kafka_consumer_retry_backoff_seconds: float
     kafka_inference_cache_ttl_seconds: int
@@ -140,6 +141,11 @@ def load_infra_settings() -> InfraSettings:
         kafka_persistence_group_id=os.getenv(
             "KAFKA_PERSISTENCE_GROUP_ID",
             "adai-db-persistence",
+        ),
+
+        kafka_realtime_group_id=os.getenv(
+            "KAFKA_REALTIME_GROUP_ID",
+            "adai-realtime-updates",
         ),
 
         kafka_consumer_max_retries=int(

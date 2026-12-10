@@ -1,14 +1,17 @@
 """
 Prometheus metrics for the Ad Intelligence Platform.
 
-Two processes publish metrics and Prometheus scrapes both of them:
+Three processes publish metrics and Prometheus scrapes all of them:
 
   API process     uvicorn app.main:app            ->  GET :8000/metrics
-                  HTTP request timings (every route), host CPU and memory.
+                  HTTP timings, host CPU/memory, Redis cache/health and WebSockets.
 
   Runner process  python -m app.synthetic.runner  ->  GET :8001/metrics
-                  Model timings, total ad-decision time, DB write time,
-                  rows written.
+                  Existing local-runner model and DB-write timings.
+
+  Worker process  python -m app.kafka_workers     ->  GET :8002/metrics
+                  Kafka producer/consumer outcomes, lag, retries, DLQ, inference,
+                  persistence and Redis projection timings.
 
 Design rules
 ------------
@@ -32,8 +35,8 @@ import time
 from collections import deque
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from prometheus_client import REGISTRY, Counter, Histogram, start_http_server
-from prometheus_client.core import GaugeMetricFamily
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram, start_http_server
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fastapi import FastAPI
@@ -118,6 +121,117 @@ EVENT_TO_PERSIST_SECONDS = Histogram(
     ["region"],
     buckets=PERSIST_DELAY_BUCKETS,
 )
+
+# Kafka / Redis / WebSocket metrics. These are intentionally separate from
+# the existing HTTP and runner metrics to avoid duplicate instrumentation.
+KAFKA_PRODUCER_MESSAGES_TOTAL = Counter(
+    "adai_kafka_producer_messages_total",
+    "Raw Kafka producer messages by outcome.",
+    ["outcome"],
+)
+KAFKA_CONSUMER_MESSAGES_TOTAL = Counter(
+    "adai_kafka_consumer_messages_total",
+    "Kafka consumer messages by consumer stage and outcome.",
+    ["consumer", "outcome"],
+)
+KAFKA_CONSUMER_RETRIES_TOTAL = Counter(
+    "adai_kafka_consumer_retries_total",
+    "Kafka consumer processing retries.",
+    ["consumer"],
+)
+KAFKA_DLQ_MESSAGES_TOTAL = Counter(
+    "adai_kafka_dlq_messages_total",
+    "Messages successfully written to a dead-letter topic.",
+    ["stage"],
+)
+KAFKA_CONSUMER_PROCESSING_SECONDS = Histogram(
+    "adai_kafka_consumer_processing_seconds",
+    "Kafka message/batch processing duration in seconds.",
+    ["consumer"],
+    buckets=INFERENCE_BUCKETS,
+)
+KAFKA_CONSUMER_LAG_MESSAGES = Gauge(
+    "adai_kafka_consumer_lag_messages",
+    "Estimated Kafka consumer lag by group/topic partition.",
+    ["consumer", "topic", "partition"],
+)
+REDIS_UP = Gauge("adai_redis_up", "Whether Redis is reachable (1) or not (0).")
+KAFKA_UP = Gauge("adai_kafka_up", "Whether Kafka is reachable (1) or not (0).")
+REDIS_MEMORY_USED_BYTES = Gauge("adai_redis_memory_used_bytes", "Redis used memory in bytes.")
+WEBSOCKET_CONNECTIONS = Gauge(
+    "adai_websocket_connections",
+    "Currently connected WebSocket clients by endpoint.",
+    ["endpoint"],
+)
+REDIS_REALTIME_EVENT_PROCESSING_SECONDS = Histogram(
+    "adai_redis_realtime_event_processing_seconds",
+    "Time to update the Redis real-time projection and publish its notification.",
+    buckets=INFERENCE_BUCKETS,
+)
+KAFKA_ML_INFERENCE_SECONDS = Histogram(
+    "adai_kafka_ml_inference_seconds",
+    "CTR, fraud and recommendation model inference time in the Kafka worker.",
+    buckets=INFERENCE_BUCKETS,
+)
+DB_PERSISTENCE_SECONDS = Histogram(
+    "adai_kafka_db_persistence_seconds",
+    "Time spent persisting Kafka prediction batches to Neon.",
+    buckets=DB_WRITE_BUCKETS,
+)
+
+
+class RedisCacheStatsCollector:
+    """Expose existing cache counters without maintaining duplicate counters."""
+
+    def describe(self):
+        return []
+
+    def collect(self):
+        try:
+            from app.core.cache import cache_stats
+            stats = cache_stats()
+        except Exception:
+            return
+        family = CounterMetricFamily(
+            "adai_redis_cache_operations",
+            "Cumulative Redis response-cache operations since process start.",
+            labels=["operation", "outcome"],
+        )
+        for operation, outcome, key in (
+            ("get", "hit", "hits"),
+            ("get", "miss", "misses"),
+            ("cache", "bypassed", "bypassed"),
+            ("cache", "error", "errors"),
+            ("invalidate", "deleted_keys", "invalidations"),
+        ):
+            family.add_metric([operation, outcome], float(stats.get(key, 0)))
+        yield family
+
+
+_lag_last_checked: dict[str, float] = {}
+
+
+async def update_consumer_lag(consumer: Any, consumer_name: str, min_interval: float = 10.0) -> None:
+    """Best-effort lag estimate; monitoring failure must not stop consumption."""
+    now = time.monotonic()
+    if now - _lag_last_checked.get(consumer_name, 0.0) < min_interval:
+        return
+    _lag_last_checked[consumer_name] = now
+    try:
+        partitions = consumer.assignment()
+        if not partitions:
+            return
+        end_offsets = await consumer.end_offsets(partitions)
+        for partition in partitions:
+            position = await consumer.position(partition)
+            end_offset = end_offsets.get(partition, position)
+            KAFKA_CONSUMER_LAG_MESSAGES.labels(
+                consumer=consumer_name,
+                topic=partition.topic,
+                partition=str(partition.partition),
+            ).set(max(0, end_offset - position))
+    except Exception:
+        log.debug("Could not update Kafka lag for %s", consumer_name, exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +423,18 @@ class HostCollector:
 # API wiring
 # ---------------------------------------------------------------------------
 
+def start_worker_metrics_server(port: Optional[int] = None) -> bool:
+    """Expose metrics from the separate Kafka worker process on port 8002."""
+    port = port or _env_int("KAFKA_WORKER_METRICS_PORT", 8002)
+    try:
+        start_http_server(port)
+    except OSError as exc:
+        log.warning("Kafka worker metrics server not started on port %s: %s", port, exc)
+        return False
+    log.info("Kafka worker metrics available at http://0.0.0.0:%s/metrics", port)
+    return True
+
+
 def install_metrics(app: "FastAPI") -> None:
     """
     Add request-timing middleware and GET /metrics to the FastAPI app.
@@ -323,6 +449,10 @@ def install_metrics(app: "FastAPI") -> None:
         REGISTRY.register(HostCollector())
     except Exception as exc:  # psutil missing or already registered
         log.warning("Host CPU/memory metrics disabled: %s", exc)
+    try:
+        REGISTRY.register(RedisCacheStatsCollector())
+    except Exception as exc:
+        log.debug("Redis cache metrics collector already registered: %s", exc)
 
     instrumentator = Instrumentator(
         should_group_status_codes=True,    # 2xx / 3xx / 4xx / 5xx

@@ -15,6 +15,7 @@ Run with:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
@@ -83,6 +84,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 logger.warning("%s is enabled but unreachable: %s", name.capitalize(), result.get("error"))
     # ────────────────────────────────────────────────────────────────────
     # Kafka startup — additive, does not block API startup
+    async def refresh_infrastructure_metrics() -> None:
+        while True:
+            try:
+                await check_all()
+            except Exception:
+                logger.debug("Periodic infrastructure metric refresh failed", exc_info=True)
+            await asyncio.sleep(30)
+
+    infra_metrics_task = asyncio.create_task(
+        refresh_infrastructure_metrics(),
+        name="adai-infrastructure-metrics",
+    )
+
     if settings.kafka_enabled:
         try:
             await kafka_event_producer.start()
@@ -98,6 +112,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield  # application is running
 
     # Shutdown
+    infra_metrics_task.cancel()
+    try:
+        await infra_metrics_task
+    except asyncio.CancelledError:
+        pass
+
     # Kafka shutdown
     try:
         await kafka_event_producer.stop()

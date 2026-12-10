@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import time
+import time
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +16,11 @@ from aiokafka.errors import ConsumerStoppedError
 from sqlalchemy import text
 
 from app.core.config import settings
+from app.core.metrics import (
+    DB_PERSISTENCE_SECONDS, KAFKA_CONSUMER_MESSAGES_TOTAL,
+    KAFKA_CONSUMER_PROCESSING_SECONDS, KAFKA_CONSUMER_RETRIES_TOTAL,
+    KAFKA_DLQ_MESSAGES_TOTAL, update_consumer_lag,
+)
 from app.db.session import AsyncSessionLocal
 from app.kafka_producer import json_serializer
 from app.synthetic.db_writer import SyntheticEventWriter
@@ -203,14 +209,18 @@ class KafkaPersistenceConsumer:
 
     async def _persist_batch(self, events: list[SyntheticEvent]) -> None:
         """Write many events in ONE transaction / ONE database connection."""
-        async with AsyncSessionLocal() as session:
-            writer = SyntheticEventWriter(
-                session=session,
-                batch_size=len(events),
-                fraud_event_threshold=0.50,
-                strict=True,
-            )
-            await writer.write(events)
+        started = time.perf_counter()
+        try:
+            async with AsyncSessionLocal() as session:
+                writer = SyntheticEventWriter(
+                    session=session,
+                    batch_size=len(events),
+                    fraud_event_threshold=0.50,
+                    strict=True,
+                )
+                await writer.write(events)
+        finally:
+            DB_PERSISTENCE_SECONDS.observe(time.perf_counter() - started)
 
     async def _persist_single_with_retries(self, payload: dict[str, Any]) -> None:
         retries = 0
@@ -220,6 +230,7 @@ class KafkaPersistenceConsumer:
                 return
             except Exception as exc:
                 retries += 1
+                KAFKA_CONSUMER_RETRIES_TOTAL.labels(consumer="database_persistence").inc()
                 if retries > settings.kafka_consumer_max_retries:
                     log.exception(
                         "Database persistence permanently failed event_id=%s",
@@ -271,6 +282,9 @@ class KafkaPersistenceConsumer:
                 for tp, messages in batches.items()
             }
         )
+        KAFKA_CONSUMER_MESSAGES_TOTAL.labels(
+            consumer="database_persistence", outcome="processed"
+        ).inc(total)
         log.info("Persisted batch: %d messages (%d valid)", total, len(good))
 
     async def run(self) -> None:
@@ -279,6 +293,7 @@ class KafkaPersistenceConsumer:
 
         while True:
             batches: dict[Any, list[Any]] = {}
+            started = time.perf_counter()
             try:
                 batches = await self.consumer.getmany(
                     timeout_ms=settings.kafka_persistence_batch_wait_ms,
@@ -296,5 +311,11 @@ class KafkaPersistenceConsumer:
                 for tp, messages in batches.items():
                     self.consumer.seek(tp, messages[0].offset)
                 await asyncio.sleep(5)
+            finally:
+                KAFKA_CONSUMER_PROCESSING_SECONDS.labels(
+                    consumer="database_persistence"
+                ).observe(time.perf_counter() - started)
+                if self.consumer is not None:
+                    await update_consumer_lag(self.consumer, "database_persistence")
 
 kafka_persistence_consumer = KafkaPersistenceConsumer()

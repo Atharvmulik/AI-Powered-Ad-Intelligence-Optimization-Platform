@@ -3,108 +3,123 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Dict, Set
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
-
 AIINSIGHT_PREDICTION_CHANNEL = "aiinsight:predictions"
+REALTIME_UPDATES_CHANNEL = "adai:realtime:updates"
 
 
 def _shared_redis_client():
-    """
-    Return the single shared Redis client from app/db/session.py, or None when
-    Redis is switched off (REDIS_ENABLED is not true) or cannot be imported.
-    The bus no longer builds a Redis client of its own.
-    """
     try:
-        from app.core.config import settings  # noqa: PLC0415
+        from app.core.config import settings
         if not settings.redis_enabled:
             return None
-        from app.db.session import redis_client  # noqa: PLC0415
+        from app.db.session import redis_client
         return redis_client
-    except Exception as exc:  # pragma: no cover - depends on runtime config
-        logger.warning("Redis unavailable for AI Insight event bus: %s", exc)
+    except Exception as exc:  # pragma: no cover - runtime configuration
+        logger.warning("Redis unavailable for event bus: %s", exc)
         return None
 
 
 class AIInsightPredictionBus:
-    """Shared bus for AI Insight prediction events.
+    """Channel-aware Redis Pub/Sub bus, retaining the original AI Insight API.
 
-    Uses Redis Pub/Sub when REDIS_ENABLED=true (through the shared client).
-    When Redis is unavailable or unreachable, it falls back to an in-process
-    asyncio queue bus so the same-process synthetic writer and WebSocket server
-    can still exchange events.
+    Pub/Sub is transient notification delivery, never durable event storage.
+    Each subscriber owns a queue so multiple WebSocket clients all receive
+    the same publication. Redis reconnect failures do not crash WebSockets.
     """
 
     def __init__(self, redis_client=None) -> None:
-        # An explicit client can be injected (useful for tests); otherwise reuse
-        # the shared one.
         self._redis_client = redis_client if redis_client is not None else _shared_redis_client()
-
-        self._local_queues: Set[asyncio.Queue[str]] = set()
+        self._local_queues: Dict[asyncio.Queue[str], str] = {}
         self._local_tasks: Dict[asyncio.Queue[str], asyncio.Task[None]] = {}
 
-    def subscribe(self) -> asyncio.Queue[str]:
-        queue: asyncio.Queue[str] = asyncio.Queue()
-        self._local_queues.add(queue)
-
+    def subscribe(self, channel: str = AIINSIGHT_PREDICTION_CHANNEL) -> asyncio.Queue[str]:
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1000)
+        self._local_queues[queue] = channel
         if self._redis_client is not None:
-            task = asyncio.create_task(self._redis_listener(queue))
-            self._local_tasks[queue] = task
-
+            self._local_tasks[queue] = asyncio.create_task(
+                self._redis_listener(queue, channel),
+                name=f"redis-pubsub-{channel}",
+            )
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[str]) -> None:
-        self._local_queues.discard(queue)
+        self._local_queues.pop(queue, None)
         task = self._local_tasks.pop(queue, None)
         if task and not task.done():
             task.cancel()
 
-    async def publish(self, payload: Dict[str, Any]) -> None:
+    async def publish(
+        self,
+        payload: Dict[str, Any],
+        channel: str = AIINSIGHT_PREDICTION_CHANNEL,
+        require_redis: bool = False,
+    ) -> int:
         encoded = json.dumps(payload, default=str)
-
         if self._redis_client is not None:
             try:
-                await self._redis_client.publish(AIINSIGHT_PREDICTION_CHANNEL, encoded)
-                return
-            except Exception as exc:  # pragma: no cover - fallback below keeps runtime resilient
-                logger.warning("Failed to publish AI Insight event to Redis: %s", exc)
+                return int(await self._redis_client.publish(channel, encoded))
+            except Exception as exc:
+                logger.warning("Redis Pub/Sub publish failed on %s: %s", channel, exc)
+                if require_redis:
+                    raise
+        elif require_redis:
+            raise RuntimeError("Redis is required for cross-process event delivery but is unavailable")
 
-        for queue in list(self._local_queues):
-            try:
-                await queue.put(encoded)
-            except Exception:
-                self.unsubscribe(queue)
+        # Backwards-compatible local fallback for AI Insight same-process flows.
+        # It is not considered durable or cross-process delivery.
+        for queue, subscribed_channel in list(self._local_queues.items()):
+            if subscribed_channel == channel:
+                try:
+                    if queue.full():
+                        queue.get_nowait()  # drop oldest notification; Kafka remains durable
+                    queue.put_nowait(encoded)
+                except Exception:
+                    self.unsubscribe(queue)
+        return 0
 
-    async def _redis_listener(self, queue: asyncio.Queue[str]) -> None:
+    async def _redis_listener(self, queue: asyncio.Queue[str], channel: str) -> None:
         if self._redis_client is None:
             return
-
-        pubsub = self._redis_client.pubsub()
-        try:
-            await pubsub.subscribe(AIINSIGHT_PREDICTION_CHANNEL)
-            while True:
-                try:
-                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # pragma: no cover - defensive handling
-                    logger.warning("Redis AI Insight subscriber error: %s", exc)
-                    await asyncio.sleep(0.5)
-                    continue
-
-                if message is not None:
+        while queue in self._local_queues:
+            pubsub = self._redis_client.pubsub()
+            try:
+                await pubsub.subscribe(channel)
+                while queue in self._local_queues:
+                    message = await pubsub.get_message(
+                        ignore_subscribe_messages=True,
+                        timeout=0.5,
+                    )
+                    if message is None:
+                        continue
                     data = message.get("data")
                     if isinstance(data, bytes):
-                        data = data.decode("utf-8")
+                        data = data.decode("utf-8", errors="replace")
                     if isinstance(data, str) and data:
-                        await queue.put(data)
-        finally:
-            try:
-                await pubsub.close()
-            except Exception:  # pragma: no cover
-                pass
-            self.unsubscribe(queue)
+                        if queue.full():
+                            try:
+                                queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        try:
+                            queue.put_nowait(data)
+                        except asyncio.QueueFull:
+                            pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Redis subscriber for %s disconnected: %s", channel, exc)
+                await asyncio.sleep(1.0)
+            finally:
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    try:
+                        await pubsub.close()
+                    except Exception:
+                        pass
 
 
 aiinsight_event_bus = AIInsightPredictionBus()

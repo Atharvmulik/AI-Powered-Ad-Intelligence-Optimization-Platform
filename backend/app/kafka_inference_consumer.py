@@ -17,6 +17,7 @@ from app.core.metrics import (
     KAFKA_CONSUMER_MESSAGES_TOTAL, KAFKA_CONSUMER_PROCESSING_SECONDS,
     KAFKA_CONSUMER_RETRIES_TOTAL, KAFKA_DLQ_MESSAGES_TOTAL,
     KAFKA_ML_INFERENCE_SECONDS, update_consumer_lag,
+    instrument_inference,
 )
 from app.core.cache import cache_get, cache_set
 from app.kafka_producer import json_serializer
@@ -64,6 +65,9 @@ class KafkaInferenceConsumer:
             raise RuntimeError(
                 "One or more existing ML model artifacts failed to load."
             )
+        self.ctr_adapter.predict = instrument_inference("ctr", self.ctr_adapter.predict)
+        self.fraud_predictor.predict = instrument_inference("fraud", self.fraud_predictor.predict)
+        self.recommendation_engine.recommend = instrument_inference("recommendation", self.recommendation_engine.recommend)
 
         self.producer = AIOKafkaProducer(
             bootstrap_servers=settings.kafka_bootstrap_servers,

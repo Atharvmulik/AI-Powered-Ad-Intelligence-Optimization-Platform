@@ -20,6 +20,7 @@ from app.core.metrics import (
     DB_PERSISTENCE_SECONDS, KAFKA_CONSUMER_MESSAGES_TOTAL,
     KAFKA_CONSUMER_PROCESSING_SECONDS, KAFKA_CONSUMER_RETRIES_TOTAL,
     KAFKA_DLQ_MESSAGES_TOTAL, update_consumer_lag,
+    instrument_writer,
 )
 from app.db.session import AsyncSessionLocal
 from app.kafka_producer import json_serializer
@@ -218,6 +219,7 @@ class KafkaPersistenceConsumer:
                     fraud_event_threshold=0.50,
                     strict=True,
                 )
+                writer.write = instrument_writer(writer.write)
                 await writer.write(events)
         finally:
             DB_PERSISTENCE_SECONDS.observe(time.perf_counter() - started)

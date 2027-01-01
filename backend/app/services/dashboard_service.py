@@ -1422,7 +1422,7 @@ class DashboardService:
         now = datetime.now(timezone.utc)
         metrics = await self._overview_snapshot()
         live_ctr = await self._compute_ctr(
-            start=now - timedelta(seconds=10),
+            start=now - timedelta(minutes=5),
             end=now,
         )
 

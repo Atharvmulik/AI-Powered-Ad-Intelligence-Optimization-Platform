@@ -1,6 +1,5 @@
 import useAudience from '../hooks/useAudience'
 
-import AudienceSummaryStats from '../components/audience/AudienceSummaryStats'
 import AudienceToolbar from '../components/audience/AudienceToolbar'
 import AudienceSegmentsTable from '../components/audience/AudienceSegmentsTable'
 import AudienceDemographicsPanel from '../components/audience/AudienceDemographicsPanel'
@@ -8,8 +7,6 @@ import AudienceSegmentInsights from '../components/audience/AudienceSegmentInsig
 
 export default function Audience() {
   const {
-    overview,
-
     segments,
     segmentsTotal,
     segmentsLoading,
@@ -26,11 +23,6 @@ export default function Audience() {
 
   return (
     <div className="space-y-stack-lg">
-
-      <AudienceSummaryStats
-        activeNow={overview?.live_active_now ?? 0}
-      />
-
       <AudienceToolbar />
 
       <div className="grid grid-cols-12 gap-gutter">

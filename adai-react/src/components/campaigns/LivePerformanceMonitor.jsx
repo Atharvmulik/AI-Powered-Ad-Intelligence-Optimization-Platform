@@ -74,38 +74,57 @@ export default function LivePerformanceMonitor({ livePerformance }) {
 
   // Seed chart + counters from the REST response (once)
   useEffect(() => {
-    if (!livePerformance || initializedRef.current) return
-    initializedRef.current = true
+    if (!livePerformance) return
 
-    let points = []
-    if (Array.isArray(livePerformance.chart_data)) {
-      points = livePerformance.chart_data.map((d) => ({
-        time: utcClockToLocal(d.time),
-        ctr: d.ctr ?? null,
-        predictedCtr: d.predicted_ctr ?? null,
-        fraudRate: d.fraud_rate ?? null,
-        events: d.events ?? 0,
+    if (!initializedRef.current) {
+      initializedRef.current = true
+
+      let points = []
+      if (Array.isArray(livePerformance.chart_data)) {
+        points = livePerformance.chart_data.map((d) => ({
+          time: utcClockToLocal(d.time),
+          ctr: d.ctr ?? null,
+          predictedCtr: d.predicted_ctr ?? null,
+          fraudRate: d.fraud_rate ?? null,
+          events: d.events ?? 0,
+        }))
+      } else if (Array.isArray(livePerformance.timestamps)) {
+        // legacy arrays
+        const ctrHistory = livePerformance.ctr_history ?? []
+        const fraudHistory = livePerformance.fraud_rate_history ?? []
+        points = livePerformance.timestamps.map((ts, i) => ({
+          time: new Date(ts).toLocaleTimeString('en-US', TIME_FORMAT),
+          ctr: ctrHistory[i] ?? null,
+          predictedCtr: null,
+          fraudRate: fraudHistory[i] ?? null,
+          events: livePerformance.events_per_second ?? 0,
+        }))
+      }
+
+      setCtrData(points)
+      setLiveCounters((prev) => ({
+        ...prev,
+        eventsPerSec: livePerformance.events_per_second ?? 0,
+        activeUsers: livePerformance.active_users ?? 0,
+        fraudBlockedToday: livePerformance.fraud_blocked_today ?? 0,
+        avgLatency: livePerformance.avg_latency_ms ?? 0,
       }))
-    } else if (Array.isArray(livePerformance.timestamps)) {
-      // legacy arrays
-      const ctrHistory = livePerformance.ctr_history ?? []
-      const fraudHistory = livePerformance.fraud_rate_history ?? []
-      points = livePerformance.timestamps.map((ts, i) => ({
-        time: new Date(ts).toLocaleTimeString('en-US', TIME_FORMAT),
-        ctr: ctrHistory[i] ?? null,
-        predictedCtr: null,
-        fraudRate: fraudHistory[i] ?? null,
-        events: livePerformance.events_per_second ?? 0,
+    } else {
+      setLiveCounters((prev) => ({
+        ...prev,
+        eventsPerSec: livePerformance.events_per_second ?? prev.eventsPerSec,
+        activeUsers: livePerformance.active_users ?? prev.activeUsers,
+        fraudBlockedToday: livePerformance.fraud_blocked_today ?? prev.fraudBlockedToday,
+        avgLatency: livePerformance.avg_latency_ms ?? prev.avgLatency,
       }))
     }
 
-    setCtrData(points)
-    setLiveCounters((prev) => ({
+    setHistory((prev) => ({
       ...prev,
-      eventsPerSec: livePerformance.events_per_second ?? 0,
-      activeUsers: livePerformance.active_users ?? 0,
-      fraudBlockedToday: livePerformance.fraud_blocked_today ?? 0,
-      avgLatency: livePerformance.avg_latency_ms ?? 0,
+      events: [...prev.events, livePerformance.events_per_second ?? 0].slice(-HISTORY_LENGTH),
+      users: [...prev.users, livePerformance.active_users ?? 0].slice(-HISTORY_LENGTH),
+      fraud: [...prev.fraud, livePerformance.fraud_blocked_today ?? 0].slice(-HISTORY_LENGTH),
+      latency: [...prev.latency, livePerformance.avg_latency_ms ?? 0].slice(-HISTORY_LENGTH),
     }))
   }, [livePerformance])
 
@@ -195,15 +214,6 @@ export default function LivePerformanceMonitor({ livePerformance }) {
             textColor="text-primary"
             sparkline={toSparkline(history.events)}
             sparkColorClass="bg-primary/60"
-          />
-          <LiveCounterCard
-            label="Active Users"
-            value={Math.round(liveCounters.activeUsers).toLocaleString()}
-            subtext="Distinct users, last 15 minutes"
-            borderColor="border-info"
-            textColor="text-info"
-            sparkline={toSparkline(history.users)}
-            sparkColorClass="bg-info/60"
           />
           <LiveCounterCard
             label="Fraud Blocked (24h)"

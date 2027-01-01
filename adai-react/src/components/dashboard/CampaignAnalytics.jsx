@@ -14,8 +14,6 @@ export default function CampaignAnalytics({ analytics = null }) {
         { label: 'Raw Clicks', value: formatNumber(analytics.raw_clicks ?? 0) },
         { label: 'Legit Clicks', value: formatNumber(analytics.legit_clicks ?? 0) },
         { label: 'Effective CTR', value: formatMetricPercentage(analytics.effective_ctr) },
-        { label: 'Conversions', value: formatNumber(analytics.conversions ?? 0) },
-        { label: 'Conversion Rate', value: formatMetricPercentage(analytics.conversion_rate) },
         { label: 'Revenue', value: formatCurrency(analytics.revenue ?? 0) },
         { label: 'Fraud Rate', value: formatMetricPercentage(analytics.fraud_rate) },
       ]

@@ -5,11 +5,6 @@ export const navItems = [
   { to: '/dashboard/ai-insights', icon: 'psychology', label: 'AI Insights' },
   { to: '/dashboard/audience', icon: 'groups', label: 'Audience' },
   { to: '/dashboard/system-health', icon: 'health_and_safety', label: 'System Health' },
-  { to: '/dashboard/real-time-events', icon: 'sensors', label: 'Real-Time Events' },
-]
-
-export const bottomItems = [
-  { to: '/dashboard/settings', icon: 'settings', label: 'Settings' },
 ]
 
 export const pageTitles = {

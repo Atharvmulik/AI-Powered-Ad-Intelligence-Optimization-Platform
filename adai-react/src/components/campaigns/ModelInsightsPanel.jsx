@@ -1,8 +1,6 @@
 // src/components/campaigns/ModelInsightsPanel.jsx
 // Live health of the CTR, fraud and recommendation models (from ml_prediction_logs).
 
-const LATENCY_TARGET_MS = 100
-
 const pct = (v, digits = 1) => (Number.isFinite(v) ? `${(v * 100).toFixed(digits)}%` : '—')
 const num = (v, digits = 2) => (Number.isFinite(v) ? v.toFixed(digits) : '—')
 
@@ -58,7 +56,7 @@ export default function ModelInsightsPanel({ modelInsights, campaigns }) {
     )
   }
 
-  const { ctr_model: ctr, fraud_model: fraud, recommendation_engine: rec, latency } = modelInsights
+  const { ctr_model: ctr, fraud_model: fraud, recommendation_engine: rec } = modelInsights
 
   // Observed CTR across all campaigns (all-time) vs the model's recent mean prediction
   const totalImpressions = (campaigns ?? []).reduce((s, c) => s + (c.impressions ?? 0), 0)
@@ -68,8 +66,6 @@ export default function ModelInsightsPanel({ modelInsights, campaigns }) {
     ? ctr.average_prediction - observedCtr
     : null
 
-  const p95 = latency.p95_ms
-  const aboveTarget = Number.isFinite(p95) && p95 > LATENCY_TARGET_MS
   const highRiskShare = fraud.prediction_count > 0 ? fraud.high_risk_count / fraud.prediction_count : null
 
   const rows = [...(modelInsights.campaigns ?? [])]
@@ -80,7 +76,7 @@ export default function ModelInsightsPanel({ modelInsights, campaigns }) {
     <section>
       {header}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-gutter mb-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-gutter mb-6">
         <StatCard title="CTR Model" icon="ads_click" accent="text-primary" border="border-primary">
           <p className="text-2xl font-bold text-primary">{pct(ctr.average_prediction)}</p>
           <p className="text-[10px] text-on-surface-variant">mean predicted CTR · {ctr.prediction_count.toLocaleString()} predictions</p>
@@ -110,18 +106,6 @@ export default function ModelInsightsPanel({ modelInsights, campaigns }) {
           <Row label="Distinct ads" value={rec.unique_ads.toLocaleString()} />
         </StatCard>
 
-        <StatCard title="Inference Latency" icon="speed" accent="text-tertiary" border="border-tertiary">
-          <p className={`text-2xl font-bold ${aboveTarget ? 'text-amber-500' : 'text-tertiary'}`}>
-            {Number.isFinite(p95) ? `${Math.round(p95)}ms` : '—'}
-          </p>
-          <p className="text-[10px] text-on-surface-variant">p95 · target &lt; {LATENCY_TARGET_MS}ms</p>
-          <Row label="Mean" value={Number.isFinite(latency.average_ms) ? `${Math.round(latency.average_ms)}ms` : '—'} />
-          <Row
-            label="Status"
-            value={!Number.isFinite(p95) ? '—' : aboveTarget ? 'Above target' : 'Within target'}
-            valueClass={aboveTarget ? 'text-amber-500' : 'text-green-500'}
-          />
-        </StatCard>
       </div>
 
       <div className="bg-surface-container-low border border-outline-variant rounded-xl overflow-hidden">

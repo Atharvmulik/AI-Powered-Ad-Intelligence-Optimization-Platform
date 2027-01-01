@@ -5,7 +5,6 @@ import { useEffect } from 'react'
 import LivePerformanceMonitor  from '@/components/campaigns/LivePerformanceMonitor'
 import CampaignIntelligence    from '@/components/campaigns/CampaignIntelligence'
 import TopAdsTable             from '@/components/campaigns/TopAdsTable'
-import ComplianceReports       from '@/components/campaigns/ComplianceReports'
 import FraudDetectionFeed      from '@/components/campaigns/FraudDetectionFeed'
 import FraudSummaryPanel       from '@/components/campaigns/FraudSummaryPanel'
 import CampaignShapExplainer   from '@/components/campaigns/CampaignShapExplainer'
@@ -21,8 +20,6 @@ export default function Campaigns() {
     livePerformance,
     campaigns,
     topAds,
-    reports,
-    scheduledReports,
     fraudFeed,
     fraudSummary,
     placementAgent,
@@ -81,8 +78,8 @@ export default function Campaigns() {
             </p>
           </div>
           <button className="flex items-center gap-2 px-4 py-2 border border-outline-variant rounded-lg hover:bg-surface-container-high transition-colors font-body-md">
-            <span className="material-symbols-outlined text-sm">add</span>
-            New Campaign
+            
+            
           </button>
         </div>
       </section>
@@ -98,9 +95,6 @@ export default function Campaigns() {
 
       {/* Section 3B — Top Performing Ads table */}
       <TopAdsTable topAds={topAds} />
-
-      {/* Section 4 — Compliance & Performance Reports */}
-      <ComplianceReports reports={reports} scheduledReports={scheduledReports} />
 
       {/* Section 5 — Fraud Detection Feed + Summary Panel */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-gutter">

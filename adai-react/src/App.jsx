@@ -17,7 +17,6 @@ const Analytics = lazy(() => import('./pages/Analytics'))
 const AIInsights = lazy(() => import('./pages/AIInsights'))
 const Audience = lazy(() => import('./pages/Audience'))
 const SystemHealth = lazy(() => import('./pages/SystemHealth'))
-const RealTimeEvents = lazy(() => import('./pages/RealTimeEvents'))
 const NotFound = lazy(() => import('./pages/NotFound'))
 
 // ProtectedRoute guard consuming context state
@@ -51,7 +50,6 @@ export default function App() {
               <Route path="ai-insights" element={<AIInsights />} />
               <Route path="audience" element={<Audience />} />
               <Route path="system-health" element={<SystemHealth />} />
-              <Route path="real-time-events" element={<RealTimeEvents />} />
               {/* Nested dashboard unknown paths redirect back to dashboard main */}
               <Route path="*" element={<Navigate to="/dashboard" replace />} />
             </Route>

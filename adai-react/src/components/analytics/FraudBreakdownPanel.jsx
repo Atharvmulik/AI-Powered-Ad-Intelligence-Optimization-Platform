@@ -8,7 +8,7 @@ export default function FraudBreakdownPanel({ fraudBreakdown, loading }) {
   const peak = hasData ? Math.max(...data.histogram.map((b) => Math.sqrt(b.count)), 1) : 1
 
   return (
-    <div className="col-span-12 lg:col-span-4 bg-surface-container-low border border-outline-variant rounded-xl p-6 flex flex-col">
+    <div className="col-span-12 bg-surface-container-low border border-outline-variant rounded-xl p-6 flex flex-col">
       <div className="flex items-center gap-2 mb-5">
         <span className="material-symbols-outlined text-primary">shield</span>
         <div>

@@ -94,19 +94,6 @@ export default function ShapExplainer({ aiAdDecision = null, loading = false, er
           </div>
         </div>
 
-        <div className="rounded-xl border border-outline-variant/50 bg-surface-container-low/30 p-4 mb-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-[10px] font-mono uppercase tracking-[0.18em] text-on-surface-variant">Campaign</p>
-              <p className="mt-1 text-sm font-semibold text-on-surface">{decision.campaign_name || '—'}</p>
-            </div>
-            <div className="text-right">
-              <p className="text-[10px] font-mono uppercase tracking-[0.18em] text-on-surface-variant">Decision score</p>
-              <p className="mt-1 text-lg font-bold text-primary">{decision.decision_score != null ? Number(decision.decision_score).toFixed(2) : '—'}</p>
-            </div>
-          </div>
-        </div>
-
         <div className="grid grid-cols-2 gap-3 mb-4">
           <div className="rounded-lg border border-outline-variant/50 bg-surface-container-low/30 p-3">
             <p className="text-[9px] font-mono uppercase text-on-surface-variant">CTR</p>

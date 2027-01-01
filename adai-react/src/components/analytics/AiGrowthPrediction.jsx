@@ -1,9 +1,9 @@
 // src/components/analytics/AiGrowthPrediction.jsx
-// Row 3 (6/12 cols) — "Is the AI working, and what should I do about it?"
+// Row 3 — AI quality and CTR outlook.
 // Props: aiGrowthPrediction, modelPerformance, fraudBreakdown, shapImportance, loading, error
 
 import AiOutlookChart from './AiOutlookChart';
-import { CONFIDENCE_TONE, aucVerdict, calibrationVerdict, forecastSentence, fraudVerdict, recommendActions } from '@/utils/aiGrowthHelpers';
+import { CONFIDENCE_TONE, aucVerdict, calibrationVerdict, forecastSentence, fraudVerdict } from '@/utils/aiGrowthHelpers';
 
 const TONE_TEXT = {
   good: 'text-emerald-300',
@@ -45,10 +45,9 @@ export default function AiGrowthPrediction({ aiGrowthPrediction, modelPerformanc
 
   const aucInfo = aucVerdict(auc);
   const calibrationInfo = calibrationVerdict(predicted, actual);
-  const actions = recommendActions({ auc, predicted, actual, flaggedRate, confidence, growth: growth?.growth_forecast });
 
   return (
-    <div className="col-span-12 md:col-span-6 lg:col-span-6 bg-surface-container-low border border-outline-variant rounded-xl p-6">
+    <div className="col-span-12 bg-surface-container-low border border-outline-variant rounded-xl p-6">
       <div className="flex items-start justify-between gap-3 mb-1">
         <div className="flex items-center gap-2">
           <span className="material-symbols-outlined text-primary">psychology</span>
@@ -103,14 +102,6 @@ export default function AiGrowthPrediction({ aiGrowthPrediction, modelPerformanc
             </div>
           )}
 
-          <div className="p-4 rounded-lg bg-surface-container-lowest border border-outline-variant/40">
-            <p className="text-[10px] uppercase tracking-wider text-primary mb-1.5">What to do</p>
-            <ul className="space-y-1.5">
-              {actions.map((action) => (
-                <li key={action} className="text-sm text-on-surface">{action}</li>
-              ))}
-            </ul>
-          </div>
         </>
       )}
     </div>

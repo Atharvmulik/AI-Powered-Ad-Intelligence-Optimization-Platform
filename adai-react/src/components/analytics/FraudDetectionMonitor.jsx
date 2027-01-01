@@ -1,5 +1,5 @@
 // src/components/analytics/FraudDetectionMonitor.jsx
-// Right panel of export+fraud row — live fraud detection table with summary chips.
+// Full-width live fraud detection table with summary chips.
 
 import { fraudScoreBg, actionChip } from '@/utils/analyticsHelpers';
 
@@ -16,7 +16,7 @@ export default function FraudDetectionMonitor({ fraudMonitor }) {
   const { blocked_today, flagged, clean, events } = fraudMonitor;
 
   return (
-    <div className="col-span-12 lg:col-span-8 bg-surface-container-low border border-red-500/20 rounded-xl overflow-hidden">
+    <div className="col-span-12 lg:col-span-12 bg-surface-container-low border border-red-500/20 rounded-xl overflow-hidden">
       {/* Header */}
       <div className="p-5 border-b border-outline-variant/30 flex items-center justify-between bg-red-500/5">
         <div className="flex items-center gap-3">

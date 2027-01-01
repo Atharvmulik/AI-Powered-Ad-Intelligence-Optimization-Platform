@@ -117,19 +117,21 @@ export function useCampaigns() {
 
   /**
    * Silent refresh (no loading flag, no error banner, keeps previous data on failure).
-   * Fast tier — light queries over the last minutes: fraud feed, fraud summary, model insights.
+   * Fast tier — live performance and light queries over the last minutes.
    */
   const refreshFast = useCallback(async () => {
     if (fastInFlight.current) return
     fastInFlight.current = true
     try {
-      const [feed, summary, insights] = await Promise.allSettled([
+      const [livePerformance, feed, summary, insights] = await Promise.allSettled([
+        campaignsService.getLivePerformance(),
         campaignsService.getFraudFeed(),
         campaignsService.getFraudSummary(),
         campaignsService.getModelInsights(),
       ] as const)
       setState(prev => ({
         ...prev,
+        livePerformance: livePerformance.status === 'fulfilled' ? livePerformance.value : prev.livePerformance,
         fraudFeed: feed.status === 'fulfilled' ? feed.value : prev.fraudFeed,
         fraudSummary: summary.status === 'fulfilled' ? summary.value : prev.fraudSummary,
         modelInsights: insights.status === 'fulfilled' ? insights.value : prev.modelInsights,

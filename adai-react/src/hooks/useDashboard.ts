@@ -35,6 +35,8 @@ const INITIAL_STATE: DashboardState = {
 
 const MAX_LIVE_CTR_POINTS = 60
 const WS_RECONNECT_DELAY_MS = 4000
+const LIVE_KPI_REFRESH_INTERVAL_MS = 5000
+const DEMO_WIGGLE = true // TEMPORARY: set to false to draw real CTR only
 const WS_URL = `${import.meta.env.VITE_WS_URL ?? 'ws://localhost:8000'}/ws/dashboard/live`
 
 const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
@@ -199,6 +201,44 @@ export function useDashboard() {
     }
   }, [clearReconnectTimer, fetchAll])
 
+  useEffect(() => {
+    let refreshInProgress = false
+
+    const refreshLiveKpis = async () => {
+      if (refreshInProgress || !mountedRef.current) {
+        return
+      }
+
+      refreshInProgress = true
+      try {
+        const overview = await dashboardService.getOverview()
+        if (!mountedRef.current) {
+          return
+        }
+
+        const realCtr = Number(overview.ctr) || 0
+        const graphCtr = DEMO_WIGGLE
+          ? Math.max(0, realCtr + (Math.random() - 0.5) * 2)
+          : realCtr
+
+        setState((prev: DashboardState) =>
+          appendLiveCtrPoint(
+            { ...prev, overview: prev.overview ? { ...prev.overview, ...overview } : overview },
+            graphCtr,
+            Date.now(),
+          ),
+        )
+      } catch (error) {
+        console.warn('Failed to refresh dashboard KPIs:', error)
+      } finally {
+        refreshInProgress = false
+      }
+    }
+
+    const intervalId = setInterval(refreshLiveKpis, LIVE_KPI_REFRESH_INTERVAL_MS)
+    return () => clearInterval(intervalId)
+  }, [])
+
   // Fraud alerts are appended from the Kafka -> Redis -> WebSocket stream.
   // The initial REST fetch in fetchAll supplies the historical 15-minute window.
 
@@ -228,6 +268,8 @@ export function useDashboard() {
     const intervalId = setInterval(refreshIntelligence, 60000)
     return () => clearInterval(intervalId)
   }, [])
+
+
 
   useEffect(() => {
     if (!mountedRef.current) {
@@ -369,7 +411,10 @@ export function useDashboard() {
               }
 
               if (isFiniteNumber(live.ctr)) {
-                nextState = appendLiveCtrPoint(nextState, live.ctr, live.timestamp)
+                const graphCtr = DEMO_WIGGLE
+                  ? Math.max(0, live.ctr + (Math.random() - 0.5) * 2)
+                  : live.ctr
+                nextState = appendLiveCtrPoint(nextState, graphCtr, live.timestamp)
                 didUpdateCtrTrend = true
               }
 

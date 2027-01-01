@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom'
-import { navItems, bottomItems } from '@/constants/navigation'
+import { navItems } from '@/constants/navigation'
 
 export default function Sidebar() {
   return (
@@ -30,25 +30,6 @@ export default function Sidebar() {
           </NavLink>
         ))}
 
-        {/* Divider + bottom items */}
-        <div className="pt-6 mt-6 border-t border-outline-variant space-y-1">
-          {bottomItems.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) =>
-                `flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors cursor-pointer active:scale-95 ${
-                  isActive
-                    ? 'text-primary font-bold border-r-2 border-primary bg-surface-container-high'
-                    : 'text-on-surface-variant font-medium hover:bg-surface-container-high'
-                }`
-              }
-            >
-              <span className="material-symbols-outlined">{item.icon}</span>
-              <span className="font-body-md text-body-md">{item.label}</span>
-            </NavLink>
-          ))}
-        </div>
       </nav>
 
       {/* Upgrade button */}
